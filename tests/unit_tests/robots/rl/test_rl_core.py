@@ -1668,3 +1668,173 @@ def test_prompt_optimizations_and_deduplication_across_all_envs():
     assert "You control a fixed-base" not in mw_prompt
     assert "Robot: one fixed-base 4-DoF Sawyer arm" in mw_prompt
     assert "pass xyz only to move_to" in mw_prompt
+
+
+def _dummy_png(seed: int = 0) -> bytes:
+    rgb = np.full((64, 64, 3), seed % 250, dtype=np.uint8)
+    rgb[10:20, 10:20] = ((seed * 37) % 255, (seed * 73) % 255, 120)
+    return encode_png(rgb)
+
+
+def test_compaction_hysteresis_and_token_budget_trim():
+    """Verify target_fraction hysteresis, token-budget safe trim, and Stage-2 non-cliff-drop."""
+    cfg = CompactionConfig.from_dict(
+        {
+            "strategy": "dynamic",
+            "max_messages": None,
+            "max_tokens": 1000,
+            "target_fraction": 0.70,
+            "keep_messages": 2,
+            "keep_recent_images": 2,
+            "keep_recent_thinking": 2,
+            "token_budget_trim": True,
+        }
+    )
+    assert cfg is not None
+    assert cfg.token_trigger == 1000
+    assert cfg.token_target == 700
+
+    conv = EpisodeConversation(
+        system_prompt="SYS",
+        user_message="TASK",
+        initial_observation_text="{}",
+        tools=[],
+        environment="libero",
+        compaction=cfg,
+        initial_images=[_dummy_png(0)],
+    )
+    for t in range(10):
+        conv.append_assistant(
+            content=None,
+            reasoning_content=("thought " * 25) + f"turn_{t}",
+            tool_calls=[
+                {
+                    "id": f"c{t}",
+                    "type": "function",
+                    "function": {"name": "view_env", "arguments": "{}"},
+                }
+            ],
+        )
+        conv.append_tool_result(
+            tool_name="view_env",
+            tool_call_id=f"c{t}",
+            text=f'{{"step": {t}, "note": "keep context intact"}}',
+            images=[_dummy_png(t + 1)],
+        )
+
+    assert len(conv.messages) == 21
+    # Token budget exceeds 1000; hysteresis drives it <= 700 with progressive budget trim
+    assert conv.maybe_compact() is True
+    assert conv.compaction_attempts == 1
+    assert len(conv.compaction_events) == 1
+    assert conv.estimate_tokens() <= 700
+    # Must retain substantially more tail messages than keep_messages=2 cliff-drop!
+    assert len(conv.messages) > 6
+    assert conv.messages[0].kind == "opening"
+    # Verify assistant-tool pairing preserved at trim boundary
+    assert conv.messages[1].kind == "assistant"
+    # Immediately next small addition does NOT trigger sawtooth compaction
+    conv.append_assistant(
+        content=None,
+        reasoning_content="tiny follow-up",
+        tool_calls=[{"id": "c99", "type": "function", "function": {"name": "finish", "arguments": "{}"}}],
+    )
+    conv.append_tool_result(tool_name="finish", tool_call_id="c99", text="{}")
+    assert conv.maybe_compact() is False
+
+
+def test_stepped_batch_image_and_sync_thinking_pruning():
+    """Verify Claude-style stepped batch pruning keeps prefix immutable inside each interval."""
+    cfg = CompactionConfig.from_dict(
+        {
+            "strategy": "dynamic",
+            "max_messages": None,
+            "max_tokens": 500000,
+            "keep_messages": 6,
+            "keep_recent_images": 5,
+            "keep_recent_thinking": 3,
+            "image_prune_min": 5,
+            "image_prune_interval": 5,
+            "sync_prune_thinking": True,
+            "preserve_opening_images": True,
+        }
+    )
+    conv = EpisodeConversation(
+        system_prompt="SYS",
+        user_message="TASK",
+        initial_observation_text="{}",
+        tools=[],
+        environment="libero",
+        compaction=cfg,
+        initial_images=[_dummy_png(0)],
+    )
+    events_per_turn = []
+    surviving_non_open_imgs = []
+    for t in range(10):
+        assert conv.maybe_compact() in (True, False)
+        events_per_turn.append(len(conv.compaction_events))
+        surviving_non_open_imgs.append(sum(len(m.images) for m in conv.messages[1:]))
+        conv.append_assistant(
+            content=None,
+            reasoning_content=f"plan step {t}",
+            tool_calls=[{"id": f"c{t}", "type": "function", "function": {"name": "view_env", "arguments": "{}"}}],
+        )
+        conv.append_tool_result(
+            tool_name="view_env",
+            tool_call_id=f"c{t}",
+            text=f'{{"step": {t}}}',
+            images=[_dummy_png(t + 1)],
+        )
+    # After 10 non-opening images, crossing min(5)+interval(5)=10 triggers 1 prune down to 5 imgs & 3 thinks!
+    assert conv.maybe_compact() is True
+    assert len(conv.compaction_events) == 1
+    assert conv.compaction_events[0]["reason"] == "image_interval"
+    assert sum(len(m.images) for m in conv.messages[1:]) == 5
+    # Opening image is preserved
+    assert len(conv.messages[0].images) == 1
+    # Thinking was pruned in the exact same single mutation down to keep_recent_thinking=3
+    surviving_thinks = sum(
+        1 for m in conv.messages[1:] if m.kind == "assistant" and m.wire[0].get("reasoning_content")
+    )
+    assert surviving_thinks == 3
+    assert len(conv.messages) == 21  # no structural message drop!
+
+
+def test_stage2_force_does_not_cliff_drop_when_strip_suffices():
+    """Passing true prompt_tokens + max_allowed_tokens avoids false Stage-2 cliff-drop."""
+    cfg = CompactionConfig.from_dict(
+        {
+            "strategy": "dynamic",
+            "max_messages": None,
+            "max_tokens": 48000,
+            "target_fraction": 0.70,
+            "keep_messages": 6,
+            "keep_recent_images": 2,
+            "keep_recent_thinking": 2,
+            "token_budget_trim": True,
+        }
+    )
+    conv = EpisodeConversation(
+        system_prompt="SYS",
+        user_message="TASK",
+        initial_observation_text="{}",
+        tools=[],
+        environment="libero",
+        compaction=cfg,
+        initial_images=[_dummy_png(0)],
+    )
+    for t in range(12):
+        conv.append_assistant(
+            content=None,
+            reasoning_content=("R " * 800) + f"{t}",
+            tool_calls=[{"id": f"c{t}", "type": "function", "function": {"name": "view_env", "arguments": "{}"}}],
+        )
+        conv.append_tool_result(
+            tool_name="view_env",
+            tool_call_id=f"c{t}",
+            text='{"ok": true}',
+            images=[_dummy_png(t + 1)],
+        )
+    # Force Stage-2 with actual prompt tokens=25000, max_allowed=22000 (easily met by stripping thinking/images)
+    assert conv.maybe_compact(current_tokens=25000, max_allowed_tokens=22000, force=True) is True
+    assert len(conv.messages) == 25  # All messages preserved! Zero false cliff-drop!

@@ -364,11 +364,37 @@ class CompactionConfig:
     context_window: int | None = 262144
     max_fraction: float | None = 0.7
     max_tokens: int | None = None
+    target_fraction: float | None = None
+    target_tokens: int | None = None
     preserve_first_user_message: bool = True
     strategy: Literal["base", "dynamic"] = "base"
     keep_recent_images: int = 4
     keep_recent_thinking: int = 4
     preserve_opening_images: bool = True
+    image_prune_min: int | None = None
+    image_prune_interval: int | None = None
+    sync_prune_thinking: bool = False
+    thinking_prune_interval: int | None = None
+    token_budget_trim: bool = False
+    inject_trim_digest: bool = False
+
+    def __post_init__(self) -> None:
+        if self.target_fraction is not None and not (0.0 < float(self.target_fraction) <= 1.0):
+            raise ValueError(
+                f"target_fraction must be in (0.0, 1.0], got {self.target_fraction!r}"
+            )
+        if self.target_tokens is not None and int(self.target_tokens) <= 0:
+            raise ValueError(f"target_tokens must be positive, got {self.target_tokens!r}")
+        if self.image_prune_min is not None and int(self.image_prune_min) < 0:
+            raise ValueError(f"image_prune_min must be >= 0, got {self.image_prune_min!r}")
+        if self.image_prune_interval is not None and int(self.image_prune_interval) <= 0:
+            raise ValueError(
+                f"image_prune_interval must be positive, got {self.image_prune_interval!r}"
+            )
+        if self.thinking_prune_interval is not None and int(self.thinking_prune_interval) <= 0:
+            raise ValueError(
+                f"thinking_prune_interval must be positive, got {self.thinking_prune_interval!r}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> CompactionConfig | None:
@@ -381,6 +407,11 @@ class CompactionConfig:
         raw_context_window = data.get("context_window", 262144)
         raw_max_fraction = data.get("max_fraction", 0.7)
         raw_max_tokens = data.get("max_tokens")
+        raw_target_fraction = data.get("target_fraction")
+        raw_target_tokens = data.get("target_tokens")
+        raw_img_min = data.get("image_prune_min")
+        raw_img_iv = data.get("image_prune_interval")
+        raw_think_iv = data.get("thinking_prune_interval")
         return cls(
             max_messages=(None if raw_max_messages is None else int(raw_max_messages)),
             keep_messages=int(data.get("keep_messages", 10)),
@@ -391,6 +422,12 @@ class CompactionConfig:
                 None if raw_max_fraction is None else float(raw_max_fraction)
             ),
             max_tokens=None if raw_max_tokens is None else int(raw_max_tokens),
+            target_fraction=(
+                None if raw_target_fraction is None else float(raw_target_fraction)
+            ),
+            target_tokens=(
+                None if raw_target_tokens is None else int(raw_target_tokens)
+            ),
             preserve_first_user_message=bool(
                 data.get("preserve_first_user_message", True)
             ),
@@ -398,6 +435,12 @@ class CompactionConfig:
             keep_recent_images=int(data.get("keep_recent_images", 4)),
             keep_recent_thinking=int(data.get("keep_recent_thinking", 4)),
             preserve_opening_images=bool(data.get("preserve_opening_images", True)),
+            image_prune_min=None if raw_img_min is None else int(raw_img_min),
+            image_prune_interval=None if raw_img_iv is None else int(raw_img_iv),
+            sync_prune_thinking=bool(data.get("sync_prune_thinking", False)),
+            thinking_prune_interval=None if raw_think_iv is None else int(raw_think_iv),
+            token_budget_trim=bool(data.get("token_budget_trim", False)),
+            inject_trim_digest=bool(data.get("inject_trim_digest", False)),
         )
 
     @classmethod
@@ -416,6 +459,19 @@ class CompactionConfig:
         if self.max_fraction is not None and self.context_window is not None:
             return int(self.context_window * self.max_fraction)
         return None
+
+    @property
+    def token_target(self) -> int | None:
+        """Return the post-compaction target token budget (lower hysteresis bound)."""
+        if self.target_tokens is not None:
+            return int(self.target_tokens)
+        trigger = self.token_trigger
+        if self.target_fraction is not None:
+            if trigger is not None:
+                return int(trigger * float(self.target_fraction))
+            if self.context_window is not None:
+                return int(self.context_window * float(self.target_fraction))
+        return trigger
 
 
 def _strip_message_images(msg: LogicalMessage) -> LogicalMessage:
@@ -488,6 +544,61 @@ def find_safe_cutoff(messages: Sequence[LogicalMessage], keep_messages: int) -> 
                         cutoff = owner
                         changed = True
     return cutoff
+
+
+def _trimmed_view(
+    messages: Sequence[LogicalMessage],
+    cutoff: int,
+    preserve_first_user_message: bool,
+) -> list[LogicalMessage]:
+    trimmed = list(messages[cutoff:])
+    if preserve_first_user_message and messages:
+        opening = messages[0]
+        if not trimmed or trimmed[0] is not opening:
+            trimmed = [opening, *trimmed]
+    return trimmed
+
+
+def find_token_budget_cutoff(
+    messages: Sequence[LogicalMessage],
+    *,
+    target_tokens: int,
+    min_keep_messages: int,
+    preserve_first_user_message: bool,
+    tools: Sequence[dict[str, Any]] | None = None,
+    count_text: Callable[[str], int] | None = None,
+    scale: float = 1.0,
+) -> int:
+    """Return earliest safe cutoff fitting within ``target_tokens`` while preserving tool/retry pairs.
+
+    Binary-searches ``k >= min_keep_messages`` through ``find_safe_cutoff`` so that the
+    maximum contiguous recent history within budget is retained instead of cliff-dropping
+    all messages down to ``min_keep_messages``.
+    """
+    n = len(messages)
+    floor_keep = max(1, min_keep_messages)
+    max_cutoff = find_safe_cutoff(messages, floor_keep)
+    if max_cutoff <= 0:
+        return 0
+    best_cutoff = max_cutoff
+    lo, hi = floor_keep, max(floor_keep, n - 1)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        c = find_safe_cutoff(messages, mid)
+        if c <= 0 or (preserve_first_user_message and c <= 1):
+            hi = mid - 1
+            continue
+        view = _trimmed_view(messages, c, preserve_first_user_message)
+        if len(view) >= n:
+            hi = mid - 1
+            continue
+        est = round(estimate_logical_tokens(view, tools, count_text) * scale)
+        if est <= target_tokens:
+            best_cutoff = c
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best_cutoff
 
 
 def estimate_logical_tokens(
@@ -582,6 +693,7 @@ class EpisodeConversation:
         self._chain_compaction_event_idx: int | None = None
         self._chain_turn_indices: list[int] = []
         self._total_assistant_turns: int = 0
+        self.compaction_attempts: int = 0
 
     def images(self) -> list[bytes]:
         """Return all raw binary PNG images across active messages in order."""
@@ -673,23 +785,80 @@ class EpisodeConversation:
             )
         return chains
 
-    def _compact_base(self, cfg: CompactionConfig) -> bool:
-        cutoff = find_safe_cutoff(self.messages, cfg.keep_messages)
-        if cutoff <= 0:
-            return False
-        trimmed = list(self.messages[cutoff:])
-        if cfg.preserve_first_user_message:
-            opening = self.messages[0]
-            if not trimmed or trimmed[0] is not opening:
-                trimmed = [opening, *trimmed]
-        if trimmed == self.messages:
-            return False
+    def _set_messages(self, trimmed: list[LogicalMessage]) -> None:
         self.messages = trimmed
         active_ids = {id(m) for m in trimmed}
         self._openai_wire_cache = {
             k: v for k, v in self._openai_wire_cache.items() if k in active_ids
         }
+
+    def _build_trim_digest_message(self, dropped: Sequence[LogicalMessage]) -> LogicalMessage | None:
+        actions: list[str] = []
+        for m in dropped:
+            if m.kind != "assistant":
+                continue
+            for w in m.wire:
+                for tc in w.get("tool_calls") or ():
+                    fn = (tc.get("function") or {}).get("name") or ""
+                    args = (tc.get("function") or {}).get("arguments") or ""
+                    if isinstance(args, str) and len(args) > 64:
+                        args = args[:61] + "..."
+                    elif not isinstance(args, str):
+                        args = json.dumps(args, ensure_ascii=False)[:64]
+                    actions.append(f"{fn}({args})" if fn else "")
+        actions = [a for a in actions if a]
+        if not actions:
+            return None
+        tail_summary = "; ".join(actions[-6:])
+        text = (
+            f"[History digest: omitted {len(dropped)} earlier messages covering "
+            f"{len(actions)} tool steps; latest omitted actions: {tail_summary}]"
+        )
+        return LogicalMessage(kind="retry", wire=({"role": "user", "content": text},))
+
+    def _apply_cutoff(self, cfg: CompactionConfig, cutoff: int) -> bool:
+        if cutoff <= 0:
+            return False
+        trimmed = _trimmed_view(self.messages, cutoff, cfg.preserve_first_user_message)
+        if cfg.inject_trim_digest:
+            start_idx = 1 if cfg.preserve_first_user_message and self.messages else 0
+            if cutoff > start_idx:
+                digest = self._build_trim_digest_message(self.messages[start_idx:cutoff])
+                if digest is not None:
+                    insert_at = 1 if cfg.preserve_first_user_message and trimmed and trimmed[0] is self.messages[0] else 0
+                    trimmed = [*trimmed[:insert_at], digest, *trimmed[insert_at:]]
+        if trimmed == self.messages:
+            return False
+        self._set_messages(trimmed)
         return True
+
+    def _compact_base(self, cfg: CompactionConfig) -> bool:
+        cutoff = find_safe_cutoff(self.messages, cfg.keep_messages)
+        return self._apply_cutoff(cfg, cutoff)
+
+    def _compact_to_target(
+        self,
+        cfg: CompactionConfig,
+        *,
+        target_tokens: int,
+        current_tokens: int | None,
+        est_after: int,
+        count_text: Callable[[str], int] | None,
+    ) -> bool:
+        if current_tokens is not None and est_after > 0:
+            scale = min(1.5, max(0.8, current_tokens / est_after))
+        else:
+            scale = 1.0
+        cutoff = find_token_budget_cutoff(
+            self.messages,
+            target_tokens=target_tokens,
+            min_keep_messages=cfg.keep_messages,
+            preserve_first_user_message=cfg.preserve_first_user_message,
+            tools=self.tools,
+            count_text=count_text,
+            scale=scale,
+        )
+        return self._apply_cutoff(cfg, cutoff)
 
     def _compact_dynamic(
         self,
@@ -698,18 +867,28 @@ class EpisodeConversation:
         current_tokens: int | None,
         count_text: Callable[[str], int] | None,
         over_messages: bool,
+        over_tokens: bool,
         force: bool = False,
+        strip_images: bool = True,
+        strip_thinking: bool = True,
+        target_tokens: int | None = None,
     ) -> bool:
         est_before = estimate_logical_tokens(self.messages, self.tools, count_text)
+        need_full = force or over_messages or over_tokens
         start_img_idx = 1 if cfg.preserve_opening_images else 0
         image_indices = [
             i
             for i in range(start_img_idx, len(self.messages))
             if self.messages[i].images
         ]
-        keep_img = max(0, cfg.keep_recent_images)
+        if not need_full and cfg.image_prune_min is not None:
+            keep_img = max(0, cfg.image_prune_min)
+        else:
+            keep_img = max(0, cfg.keep_recent_images)
         drop_img_set = (
-            set(image_indices[:-keep_img]) if keep_img > 0 else set(image_indices)
+            (set(image_indices[:-keep_img]) if keep_img > 0 else set(image_indices))
+            if strip_images
+            else set()
         )
 
         think_indices = [
@@ -720,7 +899,9 @@ class EpisodeConversation:
         ]
         keep_think = max(0, cfg.keep_recent_thinking)
         drop_think_set = (
-            set(think_indices[:-keep_think]) if keep_think > 0 else set(think_indices)
+            (set(think_indices[:-keep_think]) if keep_think > 0 else set(think_indices))
+            if strip_thinking
+            else set()
         )
 
         changed = False
@@ -736,21 +917,29 @@ class EpisodeConversation:
             updated.append(new_msg)
 
         if changed:
-            self.messages = updated
-            active_ids = {id(m) for m in updated}
-            self._openai_wire_cache = {
-                k: v for k, v in self._openai_wire_cache.items() if k in active_ids
-            }
+            self._set_messages(updated)
 
-        limit = cfg.token_trigger
+        if not (force or over_messages or over_tokens):
+            return changed
+
+        target = target_tokens if target_tokens is not None else cfg.token_target
         est_after = estimate_logical_tokens(self.messages, self.tools, count_text)
         saved = max(0, est_before - est_after)
         effective_after = (
             max(0, current_tokens - saved) if current_tokens is not None else est_after
         )
-        still_over_tokens = limit is not None and effective_after > limit
+        still_over_tokens = target is not None and effective_after > target
         if not changed or still_over_tokens or over_messages or (force and saved == 0):
-            fell_back = self._compact_base(cfg)
+            if cfg.token_budget_trim and target is not None and not over_messages:
+                fell_back = self._compact_to_target(
+                    cfg,
+                    target_tokens=target,
+                    current_tokens=effective_after,
+                    est_after=est_after,
+                    count_text=count_text,
+                )
+            else:
+                fell_back = self._compact_base(cfg)
             return changed or fell_back
         return True
 
@@ -760,12 +949,14 @@ class EpisodeConversation:
         *,
         count_text: Callable[[str], int] | None = None,
         force: bool = False,
+        max_allowed_tokens: int | None = None,
     ) -> bool:
-        """Apply base sliding-window or dynamic batch compaction when budget is exceeded.
+        """Apply base sliding-window, stepped batch pruning, or dynamic hysteresis compaction.
 
         Pass ``force=True`` on Stage-2 context-length overflow so compaction runs
         even when ``CompactionConfig.context_window`` differs from the live server's
-        context limit.
+        context limit. ``max_allowed_tokens`` caps the acceptable prompt budget
+        (e.g. ``seq_length - max_new_tokens``) alongside ``cfg.token_target``.
         """
         cfg = self.compaction
         if cfg is None:
@@ -774,28 +965,72 @@ class EpisodeConversation:
             cfg.max_messages is not None and len(self.messages) > cfg.max_messages
         )
         limit = cfg.token_trigger
-        if limit is not None:
+        if limit is not None or max_allowed_tokens is not None:
             tokens = (
                 current_tokens
                 if current_tokens is not None
                 else estimate_logical_tokens(self.messages, self.tools, count_text)
             )
-            over_tokens = tokens > limit
+            over_trigger = limit is not None and tokens > limit
+            over_allowed = max_allowed_tokens is not None and tokens > max_allowed_tokens
+            over_tokens = over_trigger or over_allowed
         else:
             over_tokens = False
-        if not (force or over_messages or over_tokens):
+
+        batch_img_triggered = False
+        batch_think_triggered = False
+        if cfg.strategy == "dynamic":
+            if cfg.image_prune_interval is not None:
+                start_img_idx = 1 if cfg.preserve_opening_images else 0
+                img_count = sum(
+                    1 for i in range(start_img_idx, len(self.messages)) if self.messages[i].images
+                )
+                img_min = max(
+                    0,
+                    cfg.image_prune_min if cfg.image_prune_min is not None else cfg.keep_recent_images,
+                )
+                batch_img_triggered = img_count >= img_min + cfg.image_prune_interval
+            if cfg.thinking_prune_interval is not None:
+                think_count = sum(
+                    1
+                    for i in range(1, len(self.messages))
+                    if self.messages[i].kind == "assistant"
+                    and any(bool(w.get("reasoning_content")) for w in self.messages[i].wire)
+                )
+                batch_think_triggered = (
+                    think_count >= max(0, cfg.keep_recent_thinking) + cfg.thinking_prune_interval
+                )
+
+        if not (force or over_messages or over_tokens or batch_img_triggered or batch_think_triggered):
             return False
 
+        self.compaction_attempts += 1
         pre_compact_msgs = list(self.messages) if self.record_history else ()
         before_len = len(self.messages)
         before_images = sum(len(m.images) for m in self.messages)
+        before_img_tokens = sum(m.image_tokens for m in self.messages)
+
+        target_cands = [x for x in (cfg.token_target, max_allowed_tokens) if x is not None]
+        effective_target = min(target_cands) if target_cands else None
+
         if cfg.strategy == "dynamic":
+            need_full = force or over_messages or over_tokens
+            strip_images = need_full or batch_img_triggered
+            strip_thinking = (
+                need_full
+                or batch_think_triggered
+                or (batch_img_triggered and cfg.sync_prune_thinking)
+            )
             compacted = self._compact_dynamic(
                 cfg,
                 current_tokens=current_tokens,
                 count_text=count_text,
                 over_messages=over_messages,
+                over_tokens=over_tokens,
                 force=force,
+                strip_images=strip_images,
+                strip_thinking=strip_thinking,
+                target_tokens=effective_target,
             )
         else:
             compacted = self._compact_base(cfg)
@@ -816,15 +1051,30 @@ class EpisodeConversation:
                 self._chain_prefix_logical_count = len(self.messages)
                 self._chain_compaction_event_idx = event_idx
                 self._chain_turn_indices = []
+            reasons = []
+            if force:
+                reasons.append("force")
+            if over_tokens:
+                reasons.append("tokens")
+            if over_messages:
+                reasons.append("messages")
+            if batch_img_triggered:
+                reasons.append("image_interval")
+            if batch_think_triggered:
+                reasons.append("thinking_interval")
+            after_img_tokens = sum(m.image_tokens for m in self.messages)
             self.compaction_events.append(
                 {
                     "event_index": event_idx,
                     "strategy": cfg.strategy,
+                    "reason": "+".join(reasons) or cfg.strategy,
                     "trigger_tokens": current_tokens,
                     "logical_messages_before": before_len,
                     "logical_messages_after": len(self.messages),
+                    "deep_trimmed": len(self.messages) < before_len,
                     "images_before": before_images,
                     "images_after": sum(len(m.images) for m in self.messages),
+                    "removed_image_tokens": max(0, before_img_tokens - after_img_tokens),
                     "full_messages_count": len(self.full_messages),
                 }
             )

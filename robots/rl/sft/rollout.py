@@ -259,7 +259,8 @@ async def run_episode(
                         and context_window - prompt_tokens < max_tokens
                     ):
                         if overflow_attempt == 0 and conv.maybe_compact(
-                            current_tokens=max(prompt_tokens, context_window),
+                            current_tokens=prompt_tokens,
+                            max_allowed_tokens=context_window - max_tokens,
                             force=True,
                         ):
                             last_turn_tokens = None
@@ -303,12 +304,10 @@ async def run_episode(
                         )
                         break
                     except ContextLengthExceededError as ctx_exc:
-                        forced_tokens = max(
-                            ctx_exc.input_tokens or context_window,
-                            context_window,
-                        )
+                        forced_tokens = ctx_exc.input_tokens or context_window
                         if overflow_attempt == 0 and conv.maybe_compact(
                             current_tokens=forced_tokens,
+                            max_allowed_tokens=context_window - max_tokens,
                             force=True,
                         ):
                             last_turn_tokens = None

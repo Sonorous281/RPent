@@ -383,6 +383,16 @@ class CompactionConfig:
             raise ValueError(
                 f"target_fraction must be in (0.0, 1.0], got {self.target_fraction!r}"
             )
+        if (
+            self.max_tokens is None
+            and self.max_fraction is not None
+            and self.target_fraction is not None
+            and float(self.target_fraction) > float(self.max_fraction)
+        ):
+            raise ValueError(
+                f"target_fraction ({self.target_fraction}) must be <= "
+                f"max_fraction ({self.max_fraction}) when max_tokens is not set"
+            )
         if self.target_tokens is not None and int(self.target_tokens) <= 0:
             raise ValueError(f"target_tokens must be positive, got {self.target_tokens!r}")
         if self.image_prune_min is not None and int(self.image_prune_min) < 0:
@@ -465,13 +475,12 @@ class CompactionConfig:
         """Return the post-compaction target token budget (lower hysteresis bound)."""
         if self.target_tokens is not None:
             return int(self.target_tokens)
-        trigger = self.token_trigger
         if self.target_fraction is not None:
-            if trigger is not None:
-                return int(trigger * float(self.target_fraction))
+            if self.max_tokens is not None:
+                return int(self.max_tokens * float(self.target_fraction))
             if self.context_window is not None:
                 return int(self.context_window * float(self.target_fraction))
-        return trigger
+        return self.token_trigger
 
 
 def _strip_message_images(msg: LogicalMessage) -> LogicalMessage:

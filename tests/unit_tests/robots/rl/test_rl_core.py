@@ -1838,3 +1838,39 @@ def test_stage2_force_does_not_cliff_drop_when_strip_suffices():
     # Force Stage-2 with actual prompt tokens=25000, max_allowed=22000 (easily met by stripping thinking/images)
     assert conv.maybe_compact(current_tokens=25000, max_allowed_tokens=22000, force=True) is True
     assert len(conv.messages) == 25  # All messages preserved! Zero false cliff-drop!
+
+
+def test_compaction_token_target_fraction_consistency():
+    """Verify target_fraction scales context_window consistently with max_fraction."""
+    cfg_ctx = CompactionConfig.from_dict(
+        {
+            "strategy": "dynamic",
+            "context_window": 65536,
+            "max_fraction": 0.85,
+            "target_fraction": 0.70,
+        }
+    )
+    assert cfg_ctx is not None
+    assert cfg_ctx.token_trigger == int(65536 * 0.85)
+    assert cfg_ctx.token_target == int(65536 * 0.70)
+
+    cfg_tok = CompactionConfig.from_dict(
+        {
+            "strategy": "dynamic",
+            "max_tokens": 1000,
+            "target_fraction": 0.70,
+        }
+    )
+    assert cfg_tok is not None
+    assert cfg_tok.token_trigger == 1000
+    assert cfg_tok.token_target == 700
+
+    with pytest.raises(ValueError, match="target_fraction"):
+        CompactionConfig.from_dict(
+            {
+                "strategy": "dynamic",
+                "context_window": 65536,
+                "max_fraction": 0.70,
+                "target_fraction": 0.80,
+            }
+        )

@@ -42,6 +42,7 @@ import hashlib
 import io
 import json
 import math
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -115,7 +116,7 @@ class LogicalMessage:
     image strings; raw PNG payloads are kept directly in ``images``.
     """
 
-    kind: str  # "opening", "assistant", "tool", "retry"
+    kind: str  # "opening", "assistant", "tool", "retry", "digest"
     wire: tuple[dict[str, Any], ...]
     tool_call_ids: tuple[str, ...] = ()
     images: tuple[bytes, ...] = ()
@@ -395,6 +396,15 @@ class CompactionConfig:
             )
         if self.target_tokens is not None and int(self.target_tokens) <= 0:
             raise ValueError(f"target_tokens must be positive, got {self.target_tokens!r}")
+        if (
+            self.token_trigger is not None
+            and self.token_target is not None
+            and self.token_target > self.token_trigger
+        ):
+            raise ValueError(
+                f"token_target ({self.token_target}) must be <= "
+                f"token_trigger ({self.token_trigger})"
+            )
         if self.image_prune_min is not None and int(self.image_prune_min) < 0:
             raise ValueError(f"image_prune_min must be >= 0, got {self.image_prune_min!r}")
         if self.image_prune_interval is not None and int(self.image_prune_interval) <= 0:
@@ -555,16 +565,77 @@ def find_safe_cutoff(messages: Sequence[LogicalMessage], keep_messages: int) -> 
     return cutoff
 
 
+_DIGEST_RE = re.compile(
+    r"^\[History digest: omitted (\d+) earlier messages covering (\d+) tool steps; "
+    r"latest omitted actions: (.*)\]$"
+)
+
+
+def _build_trim_digest_message(
+    dropped: Sequence[LogicalMessage],
+) -> LogicalMessage | None:
+    omitted_msgs = 0
+    prior_action_count = 0
+    prior_actions: list[str] = []
+    new_actions: list[str] = []
+    for m in dropped:
+        if m.kind == "digest":
+            txt = str((m.wire[0].get("content") if m.wire else "") or "")
+            match = _DIGEST_RE.match(txt)
+            if match:
+                omitted_msgs += int(match.group(1))
+                prior_action_count += int(match.group(2))
+                prior_actions.extend(a for a in match.group(3).split("; ") if a)
+                continue
+        omitted_msgs += 1
+        if m.kind != "assistant":
+            continue
+        for w in m.wire:
+            for tc in w.get("tool_calls") or ():
+                fn = (tc.get("function") or {}).get("name") or ""
+                args = (tc.get("function") or {}).get("arguments") or ""
+                if isinstance(args, str) and len(args) > 64:
+                    args = args[:61] + "..."
+                elif not isinstance(args, str):
+                    args = json.dumps(args, ensure_ascii=False)[:64]
+                if fn:
+                    new_actions.append(f"{fn}({args})")
+    total_actions = prior_action_count + len(new_actions)
+    if total_actions == 0:
+        return None
+    tail_summary = "; ".join([*prior_actions, *new_actions][-6:])
+    text = (
+        f"[History digest: omitted {omitted_msgs} earlier messages covering "
+        f"{total_actions} tool steps; latest omitted actions: {tail_summary}]"
+    )
+    return LogicalMessage(kind="digest", wire=({"role": "user", "content": text},))
+
+
 def _trimmed_view(
     messages: Sequence[LogicalMessage],
     cutoff: int,
     preserve_first_user_message: bool,
+    *,
+    inject_trim_digest: bool = False,
 ) -> list[LogicalMessage]:
     trimmed = list(messages[cutoff:])
     if preserve_first_user_message and messages:
         opening = messages[0]
         if not trimmed or trimmed[0] is not opening:
             trimmed = [opening, *trimmed]
+    if inject_trim_digest:
+        start_idx = 1 if preserve_first_user_message and messages else 0
+        if cutoff > start_idx:
+            digest = _build_trim_digest_message(messages[start_idx:cutoff])
+            if digest is not None:
+                insert_at = (
+                    1
+                    if preserve_first_user_message
+                    and trimmed
+                    and trimmed[0] is messages[0]
+                    else 0
+                )
+                trimmed = [*trimmed[:insert_at], digest, *trimmed[insert_at:]]
     return trimmed
 
 
@@ -577,6 +648,7 @@ def find_token_budget_cutoff(
     tools: Sequence[dict[str, Any]] | None = None,
     count_text: Callable[[str], int] | None = None,
     scale: float = 1.0,
+    inject_trim_digest: bool = False,
 ) -> int:
     """Return earliest safe cutoff fitting within ``target_tokens`` while preserving tool/retry pairs.
 
@@ -597,7 +669,12 @@ def find_token_budget_cutoff(
         if c <= 0 or (preserve_first_user_message and c <= 1):
             hi = mid - 1
             continue
-        view = _trimmed_view(messages, c, preserve_first_user_message)
+        view = _trimmed_view(
+            messages,
+            c,
+            preserve_first_user_message,
+            inject_trim_digest=inject_trim_digest,
+        )
         if len(view) >= n:
             hi = mid - 1
             continue
@@ -801,41 +878,15 @@ class EpisodeConversation:
             k: v for k, v in self._openai_wire_cache.items() if k in active_ids
         }
 
-    def _build_trim_digest_message(self, dropped: Sequence[LogicalMessage]) -> LogicalMessage | None:
-        actions: list[str] = []
-        for m in dropped:
-            if m.kind != "assistant":
-                continue
-            for w in m.wire:
-                for tc in w.get("tool_calls") or ():
-                    fn = (tc.get("function") or {}).get("name") or ""
-                    args = (tc.get("function") or {}).get("arguments") or ""
-                    if isinstance(args, str) and len(args) > 64:
-                        args = args[:61] + "..."
-                    elif not isinstance(args, str):
-                        args = json.dumps(args, ensure_ascii=False)[:64]
-                    actions.append(f"{fn}({args})" if fn else "")
-        actions = [a for a in actions if a]
-        if not actions:
-            return None
-        tail_summary = "; ".join(actions[-6:])
-        text = (
-            f"[History digest: omitted {len(dropped)} earlier messages covering "
-            f"{len(actions)} tool steps; latest omitted actions: {tail_summary}]"
-        )
-        return LogicalMessage(kind="retry", wire=({"role": "user", "content": text},))
-
     def _apply_cutoff(self, cfg: CompactionConfig, cutoff: int) -> bool:
         if cutoff <= 0:
             return False
-        trimmed = _trimmed_view(self.messages, cutoff, cfg.preserve_first_user_message)
-        if cfg.inject_trim_digest:
-            start_idx = 1 if cfg.preserve_first_user_message and self.messages else 0
-            if cutoff > start_idx:
-                digest = self._build_trim_digest_message(self.messages[start_idx:cutoff])
-                if digest is not None:
-                    insert_at = 1 if cfg.preserve_first_user_message and trimmed and trimmed[0] is self.messages[0] else 0
-                    trimmed = [*trimmed[:insert_at], digest, *trimmed[insert_at:]]
+        trimmed = _trimmed_view(
+            self.messages,
+            cutoff,
+            cfg.preserve_first_user_message,
+            inject_trim_digest=cfg.inject_trim_digest,
+        )
         if trimmed == self.messages:
             return False
         self._set_messages(trimmed)
@@ -855,7 +906,7 @@ class EpisodeConversation:
         count_text: Callable[[str], int] | None,
     ) -> bool:
         if current_tokens is not None and est_after > 0:
-            scale = min(1.5, max(0.8, current_tokens / est_after))
+            scale = max(0.8, current_tokens / est_after)
         else:
             scale = 1.0
         cutoff = find_token_budget_cutoff(
@@ -866,6 +917,7 @@ class EpisodeConversation:
             tools=self.tools,
             count_text=count_text,
             scale=scale,
+            inject_trim_digest=cfg.inject_trim_digest,
         )
         return self._apply_cutoff(cfg, cutoff)
 

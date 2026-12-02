@@ -1786,6 +1786,8 @@ def test_stepped_batch_image_and_sync_thinking_pruning():
             images=[_dummy_png(t + 1)],
         )
     # After 10 non-opening images, crossing min(5)+interval(5)=10 triggers 1 prune down to 5 imgs & 3 thinks!
+    assert events_per_turn == [0] * 10
+    assert surviving_non_open_imgs == list(range(10))
     assert conv.maybe_compact() is True
     assert len(conv.compaction_events) == 1
     assert conv.compaction_events[0]["reason"] == "image_interval"
@@ -1874,3 +1876,87 @@ def test_compaction_token_target_fraction_consistency():
                 "target_fraction": 0.80,
             }
         )
+    with pytest.raises(ValueError, match="token_target"):
+        CompactionConfig(max_tokens=1000, target_tokens=1500)
+
+
+def test_digest_budget_parity_repeated_compaction_and_large_scale():
+    """Repeated compactions preserve digest actions and stay inside tight target budget."""
+    cfg = CompactionConfig.from_dict(
+        {
+            "strategy": "dynamic",
+            "max_messages": None,
+            "max_tokens": 900,
+            "target_tokens": 600,
+            "keep_messages": 2,
+            "keep_recent_images": 1,
+            "keep_recent_thinking": 1,
+            "token_budget_trim": True,
+            "inject_trim_digest": True,
+        }
+    )
+    conv = EpisodeConversation(
+        system_prompt="SYS",
+        user_message="TASK",
+        initial_observation_text="{}",
+        tools=[],
+        environment="libero",
+        compaction=cfg,
+        initial_images=[_dummy_png(0)],
+    )
+    for t in range(12):
+        conv.append_assistant(
+            content=None,
+            reasoning_content=f"think_{t} " * 12,
+            tool_calls=[
+                {
+                    "id": f"c{t}",
+                    "type": "function",
+                    "function": {"name": "act", "arguments": f'{{"i": {t}}}'},
+                }
+            ],
+        )
+        conv.append_tool_result(
+            tool_name="act",
+            tool_call_id=f"c{t}",
+            text=f'{{"step": {t}}}',
+            images=[_dummy_png(t + 1)],
+        )
+    # Force compaction with tight 2x tokenization scale (chars/4 underestimated by 2x).
+    assert conv.maybe_compact(current_tokens=conv.estimate_tokens() * 2, max_allowed_tokens=600, force=True) is True
+    assert conv.messages[1].kind == "digest"
+    digest_1 = conv.messages[1].wire[0]["content"]
+    assert "act(" in digest_1
+
+    # Append more turns and compact a second time: earlier digest actions/counts must fold forward!
+    for t in range(12, 20):
+        conv.append_assistant(
+            content=None,
+            reasoning_content=f"think_{t} " * 15,
+            tool_calls=[
+                {
+                    "id": f"c{t}",
+                    "type": "function",
+                    "function": {"name": "move", "arguments": f'{{"k": {t}}}'},
+                }
+            ],
+        )
+        conv.append_tool_result(
+            tool_name="move",
+            tool_call_id=f"c{t}",
+            text=f'{{"step": {t}}}',
+            images=[_dummy_png(t + 1)],
+        )
+    assert conv.maybe_compact() is True
+    assert conv.messages[1].kind == "digest"
+    assert conv.estimate_tokens() <= 600
+    assert "move(" in conv.messages[1].wire[0]["content"]
+    conv.append_assistant(
+        content="done",
+        reasoning_content="final step",
+        tool_calls=[
+            {"id": "c_end", "type": "function", "function": {"name": "finish", "arguments": "{}"}}
+        ],
+    )
+    chains = conv.export_chains()
+    assert len(chains) == 3

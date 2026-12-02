@@ -40,6 +40,7 @@ import json
 import os
 import time
 from collections.abc import Sequence
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -260,7 +261,7 @@ async def run_episode(
                     ):
                         if overflow_attempt == 0 and conv.maybe_compact(
                             current_tokens=prompt_tokens,
-                            max_allowed_tokens=context_window - max_tokens,
+                            max_allowed_tokens=max(1, context_window - max_tokens),
                             force=True,
                         ):
                             last_turn_tokens = None
@@ -304,10 +305,15 @@ async def run_episode(
                         )
                         break
                     except ContextLengthExceededError as ctx_exc:
-                        forced_tokens = ctx_exc.input_tokens or context_window
+                        effective_ctx = (
+                            min(context_window, ctx_exc.max_context_tokens)
+                            if ctx_exc.max_context_tokens is not None
+                            else context_window
+                        )
+                        forced_tokens = ctx_exc.input_tokens or effective_ctx
                         if overflow_attempt == 0 and conv.maybe_compact(
                             current_tokens=forced_tokens,
-                            max_allowed_tokens=context_window - max_tokens,
+                            max_allowed_tokens=max(1, effective_ctx - max_tokens),
                             force=True,
                         ):
                             last_turn_tokens = None
@@ -508,16 +514,7 @@ async def run_episode(
                 "max_actions_per_call": max_actions_per_call,
                 "include_jaw_mm": include_jaw_mm,
                 "compaction": (
-                    {
-                        "strategy": compaction.strategy,
-                        "max_messages": compaction.max_messages,
-                        "max_tokens": compaction.max_tokens,
-                        "context_window": compaction.context_window,
-                        "keep_messages": compaction.keep_messages,
-                        "keep_recent_images": compaction.keep_recent_images,
-                        "keep_recent_thinking": compaction.keep_recent_thinking,
-                        "preserve_opening_images": compaction.preserve_opening_images,
-                    }
+                    asdict(compaction)
                     if compaction is not None
                     else None
                 ),

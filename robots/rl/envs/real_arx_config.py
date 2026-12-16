@@ -63,10 +63,13 @@ class _OpenFingers(_Settings):
     half_depth_m: PositiveFloat
     extension_m: PositiveFloat
     table_clearance_m: float = Field(ge=0)
+    min_overlap_m: float = Field(default=0.0, ge=0, le=0.008)
 
 
 class _Motion(_Settings):
     open_fingers: _OpenFingers | None = None
+    pad_shift_open_m: float = Field(default=0.0, ge=0)
+    pad_shift_closed_m: float | None = Field(default=None, ge=0)
     tcp_recheck_m: float = Field(default=0.008, gt=0, le=0.008)
     transport_tilts_deg: list[PositiveFloat] = Field(default_factory=list, max_length=4)
     transport_joint_margin_deg: PositiveFloat = 3.0
@@ -80,6 +83,8 @@ class _Motion(_Settings):
 
     @model_validator(mode="after")
     def _validate_distances(self):
+        if self.open_fingers and self.pad_shift_open_m >= self.open_fingers.extension_m:
+            raise ValueError("Open contact centre must lie behind the fingertip")
         angles = self.transport_tilts_deg
         if angles != sorted(set(angles)) or (angles and angles[-1] > 12):
             raise ValueError("transport_tilts_deg must increase up to 12 degrees")

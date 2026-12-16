@@ -571,6 +571,12 @@ class RecordedPerception:
         center = np.median(points, axis=0) if len(points) else None
         return points, center
 
+    def _mask_for_back_project(
+        self, mask: np.ndarray, z_range_m: list[float] | None
+    ) -> np.ndarray:
+        """Select the sampling mask without changing the recorded region."""
+        return mask
+
     def _mask_surface_sample(
         self,
         samples: np.ndarray,
@@ -917,7 +923,7 @@ class RecordedPerception:
             samples = cap.sample_box(r0, c0, r1, c1)
         else:
             metadata.update(self._mask_metadata(cap, mask))
-            samples = cap.sample_mask(mask)
+            samples = cap.sample_mask(self._mask_for_back_project(mask, z_range_m))
 
         if pixel is None and box is None:
             points, center = self._mask_surface_sample(samples, metadata, z_range_m)
@@ -1172,8 +1178,9 @@ class RecordedPerception:
                 samples = cap.sample_box(r0, c0, r1, c1)
             else:
                 job["metadata"].update(self._mask_metadata(cap, job["mask"]))
+                mask = self._mask_for_back_project(job["mask"], job["z_range_m"])
                 return self._mask_surface_sample(
-                    cap.sample_mask(job["mask"]), job["metadata"], job["z_range_m"]
+                    cap.sample_mask(mask), job["metadata"], job["z_range_m"]
                 )
             return self._surface_sample(samples, job["z_range_m"])
 

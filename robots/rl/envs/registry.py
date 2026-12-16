@@ -1014,7 +1014,7 @@ for _spec in (
         gpu_mode="cuda",
         default_vram_policy_gb=(0.0, 0.0),
         primitives_module="robots.rl.envs.real_arx",
-        primitives_cls_name="RealArxRLPrimitives",
+        primitives_cls_name="RealDualArxRLPrimitives",
         default_max_turns=60,
         backend_cls=RealArxBackend,
     ),

@@ -163,11 +163,19 @@ class PoseError:
 
     @classmethod
     def measure(
-        cls, state: dict, target: np.ndarray, orientation: Rotation, offset: np.ndarray
+        cls,
+        state: dict,
+        target: np.ndarray,
+        orientation: Rotation,
+        offset: np.ndarray,
+        *,
+        measured_offset: np.ndarray | None = None,
     ) -> PoseError:
         """Compare measured J6 feedback with the desired grasp center and rotation."""
         measured = pose_matrix(state)
-        center = (measured @ [*offset, 1.0])[:3]
+        # The pads can shift as the jaws settle, even with J6 stationary.
+        actual = offset if measured_offset is None else measured_offset
+        center = (measured @ [*actual, 1.0])[:3]
         j6_target = target - orientation.apply(offset)
         angle = (Rotation.from_matrix(measured[:3, :3]) * orientation.inv()).magnitude()
         return cls(

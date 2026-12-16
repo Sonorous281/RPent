@@ -25,7 +25,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import numpy as np
-from scipy.spatial.transform import Rotation
+from scipy.spatial.transform import Rotation, Slerp
 
 from robots.arx5.env_client import Arx5EnvClient
 from robots.arx5.observation import ArxConfig, PoseError, SnapshotClient, pose_matrix
@@ -42,6 +42,13 @@ CONTACT_DRIFT_RAD = 0.20
 # Bound deviation from the commanded path, not the remaining travel to the goal.
 REPLAN_POSITION_M = BASELINE.replan_position_m
 REPLAN_ROTATION_RAD = 0.15
+
+
+def _within_replan_limits(error: PoseError) -> bool:
+    return (
+        max(error.tcp_m, error.j6_m) <= REPLAN_POSITION_M
+        and np.deg2rad(error.angle_deg) <= REPLAN_ROTATION_RAD
+    )
 
 
 def _same_wrist(first: dict, current: dict) -> bool:
@@ -125,6 +132,7 @@ class ArxStation:
                 "Expected J6 to grasp TCP offset in metres along positive X"
             )
         self.axes = grasp_axes(np.asarray(settings.jaw_axis_j6), self.offset)
+        # Keep the physical tip envelope anchored to the station reference.
         self.fingertip_paths = {}
         fingers = self.motion.open_fingers
         if fingers is not None:
@@ -173,15 +181,39 @@ class ArxStation:
         self.allow_motion = allow_motion
         self.after_s: float | None = None
 
-    def tcp_pose(self, side: str, j6: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    @staticmethod
+    def opening(reading: dict, state: dict) -> float:
+        """Normalize a measured motor position using this arm's endpoints."""
+        closed = reading["gripper_closed_rad"]
+        width = (state["gripper_position_rad"] - closed) / (
+            reading["gripper_open_rad"] - closed
+        )
+        return float(np.clip(width, 0, 1))
+
+    def _pad_shift(self, opening: float) -> float:
+        opened = self.motion.pad_shift_open_m
+        closed = self.motion.pad_shift_closed_m
+        if closed is None:
+            return opened
+        return closed + float(np.clip(opening, 0, 1)) * (opened - closed)
+
+    def pad_offset(self, opening: float) -> np.ndarray:
+        """Return the J6-to-contact-centre vector at the measured jaw opening."""
+        return self.offset + self.axes[:, 2] * self._pad_shift(opening)
+
+    def tcp_pose(
+        self, side: str, j6: np.ndarray, *, opening: float = 1.0
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Map a measured base-relative J6 transform to the table-frame grasp pose."""
         wrist = self.bases[side] @ j6
-        return (wrist @ [*self.offset, 1])[:3], wrist[:3, :3] @ self.axes
+        return (wrist @ [*self.pad_offset(opening), 1])[:3], wrist[:3, :3] @ self.axes
 
-    def fingertip_floor(self, tool: np.ndarray) -> float:
+    def fingertip_floor(self, tool: np.ndarray, *, opening: float = 1.0) -> float:
         """Minimum TCP height in table coordinates for the open gripper."""
         return float(
-            self.motion.open_fingers.table_clearance_m - (self.tips_tcp @ tool[2]).min()
+            self.motion.open_fingers.table_clearance_m
+            - (self.tips_tcp @ tool[2]).min()
+            + self._pad_shift(opening) * tool[2, 2]
         )
 
     def wrist_pose(
@@ -190,6 +222,7 @@ class ArxStation:
         target: np.ndarray,
         tool: np.ndarray,
         *,
+        opening: float = 1.0,
         open_jaws: bool = False,
     ) -> dict:
         """Map the table-frame grasp pose to a base-relative SDK command."""
@@ -197,7 +230,7 @@ class ArxStation:
         center = base[:3, :3].T @ (target - base[:3, 3])
         wrist = base[:3, :3].T @ tool @ self.axes.T
         params = {
-            "xyz": (center - wrist @ self.offset).tolist(),
+            "xyz": (center - wrist @ self.pad_offset(opening)).tolist(),
             "quaternion_xyzw": Rotation.from_matrix(wrist).as_quat().tolist(),
         }
         if open_jaws and self.fingertip_paths:
@@ -226,11 +259,15 @@ class ArxStation:
             j6 = np.eye(4)
             j6[:3, 3] = [0.22, -0.03, 0.11]
             residuals = []
-            for angles in ([0, 0, 0], [0.3, -0.6, 1.2], [-0.7, 0.1, -1.5]):
+            for opening, angles in (
+                (1.0, [0, 0, 0]),
+                (0.5, [0.3, -0.6, 1.2]),
+                (0.0, [-0.7, 0.1, -1.5]),
+            ):
                 j6[:3, :3] = Rotation.from_euler("xyz", angles).as_matrix()
-                xyz, tool = self.tcp_pose(side, j6)
+                xyz, tool = self.tcp_pose(side, j6, opening=opening)
                 target = self.coordinates.world_position(self.coordinates.points(xyz))
-                cmd = self.wrist_pose(side, target, tool)
+                cmd = self.wrist_pose(side, target, tool, opening=opening)
                 residuals.append(float(np.linalg.norm(cmd["xyz"] - j6[:3, 3])))
                 restored = Rotation.from_quat(cmd["quaternion_xyzw"]).as_matrix()
                 if residuals[-1] > 1e-5 or not np.allclose(
@@ -244,6 +281,8 @@ class ArxStation:
             "mounts_general_m": {s: v.tolist() for s, v in mounts.items()},
             "spacing_m": spacing,
             "j6_to_tcp_m": self.offset.tolist(),
+            "j6_to_pad_open_m": self.pad_offset(1.0).tolist(),
+            "j6_to_pad_closed_m": self.pad_offset(0.0).tolist(),
             "max_roundtrip_error_m": errors,
             "depth_range_m": self.depth_ranges,
             "views": self.views,
@@ -406,6 +445,24 @@ class ArxStation:
             "feedback": state,
         }
 
+    def pose_error(
+        self,
+        reading: dict,
+        state: dict,
+        params: dict,
+    ) -> PoseError:
+        """Compare the requested pad pose with feedback at its own jaw opening."""
+        wrist = Rotation.from_quat(params["quaternion_xyzw"])
+        offset = self.pad_offset(self.opening(reading, reading["state"]))
+        center = np.asarray(params["xyz"]) + wrist.apply(offset)
+        return PoseError.measure(
+            state,
+            center,
+            wrist,
+            offset,
+            measured_offset=self.pad_offset(self.opening(reading, state)),
+        )
+
     def _pose_check(
         self,
         reading: dict,
@@ -418,49 +475,56 @@ class ArxStation:
         """Verify the commanded pose and grip independently of the path taken."""
         before = reading["state"]["gripper_position_rad"]
         open_rad = reading["gripper_open_rad"]
+        closed_rad = reading["gripper_closed_rad"]
         margin = BASELINE.gripper_endpoint_rad
-        if contact is None and abs(before - open_rad) > margin:
+        # Without verified contact the jaws must stay at the same endpoint.
+        endpoint = min((open_rad, closed_rad), key=lambda value: abs(before - value))
+        if contact is None and abs(before - endpoint) > margin:
             return None
-        wrist = Rotation.from_quat(params["quaternion_xyzw"])
         goal = np.asarray(params["xyz"])
-        center = goal + wrist.apply(self.offset)
         start = np.asarray(reading["state"]["tcp_xyz_m"])
         travel = goal - start
         length_sq = travel @ travel
+        # Match the controller's linear J6 translation and shortest rotation.
+        rotations = None
+        if replan and length_sq > 1e-12:
+            rotations = Slerp(
+                [0.0, 1.0],
+                Rotation.from_quat(
+                    [reading["state"]["tcp_quaternion_xyzw"], params["quaternion_xyzw"]]
+                ),
+            )
 
         def reached(state: dict) -> bool:
             opening = state["gripper_position_rad"]
             if contact is None:
-                stable = abs(opening - open_rad) <= margin
+                stable = abs(opening - endpoint) <= margin
             else:
                 stable = (
-                    reading["gripper_closed_rad"] + margin < opening < open_rad - margin
+                    closed_rad + margin < opening < open_rad - margin
                     and abs(opening - contact.opening) <= CONTACT_DRIFT_RAD
                     and abs(opening - before) <= 0.15
                 )
             if not stable:
                 return False
-            error = PoseError.measure(state, center, wrist, self.offset)
-            if replan:
-                if np.deg2rad(error.angle_deg) > REPLAN_ROTATION_RAD:
-                    return False
-                if max(error.tcp_m, error.j6_m) <= REPLAN_POSITION_M:
-                    return True
-                # The controller interpolates J6 along a straight segment. A
-                # stationary shortfall can pause the batch without ending the episode.
-                if length_sq <= 1e-12:
-                    return False
-                fraction = (np.asarray(state["tcp_xyz_m"]) - start) @ travel / length_sq
-                if fraction <= 0:
-                    # A stalled move can stop at its start, including encoder
-                    # jitter. Only a measured hold can count as no progress.
-                    return hold_sent and _same_wrist(reading["state"], state)
-                if fraction >= 1:
-                    return False
-                expected = center - (1 - fraction) * travel
-                deviation = PoseError.measure(state, expected, wrist, self.offset)
-                return max(deviation.tcp_m, deviation.j6_m) <= REPLAN_POSITION_M
-            return error.within_limits(tcp_m=self.motion.tcp_recheck_m)
+            error = self.pose_error(reading, state, params)
+            if not replan:
+                return error.within_limits(tcp_m=self.motion.tcp_recheck_m)
+            if _within_replan_limits(error):
+                return True
+            if rotations is None:
+                return False
+            fraction = (np.asarray(state["tcp_xyz_m"]) - start) @ travel / length_sq
+            if fraction <= 0:
+                # Only a measured hold can count as no progress.
+                return hold_sent and _same_wrist(reading["state"], state)
+            if fraction >= 1:
+                return False
+            waypoint = {
+                "xyz": start + fraction * travel,
+                "quaternion_xyzw": rotations(fraction).as_quat(),
+            }
+            return _within_replan_limits(self.pose_error(reading, state, waypoint))
 
         return reached
 
@@ -543,10 +607,8 @@ class ArxStation:
                     ),
                 )
             if samples:
-                wrist = Rotation.from_quat(params["quaternion_xyzw"])
-                center = np.asarray(params["xyz"]) + wrist.apply(self.offset)
                 for stage, state in samples.items():
-                    residual = PoseError.measure(state, center, wrist, self.offset)
+                    residual = self.pose_error(reading, state, params)
                     logger.info(
                         "ARX5 %s recheck motion_id=%s stage=%s tcp_mm=%.3f j6_mm=%.3f "
                         "angle_deg=%.3f max_speed_rad_s=%.4f opening_rad=%.4f "

@@ -29,8 +29,16 @@ Inspect `station_check.json`, `observation.json` and the first images under `$RI
 |---|---|
 | Mounts | Compare `spacing_m` and `origin_m` with the rig. The left mount has higher Y. The table height is relative to the selected origin. |
 | Camera transforms | The head maps to the table. Each wrist maps to its own J6. Compare `table_from_base @ base_from_j6 @ j6_from_camera` with the saved wrist extrinsics. |
-| Grasp TCP | Measure `j6_to_tcp_m` and `jaw_axis_j6` at several openings. The offset is fixed. Opening reports a fraction of motor travel. |
-| Open fingertips | In `eval.yaml`, `motion.open_fingers` defaults to null. Measure from the TCP to the outer edges of the open fingertips along tool X and Y (`half_width_m`, `half_depth_m`) and to the tip along +Z (`extension_m`). Set `table_clearance_m` for the station. All four values use metres. |
+| Grasp TCP | Use `j6_to_tcp_m` as the fixed station reference. Measure the inner contact-pad midpoint from it along tool +Z. Set `motion.pad_shift_open_m` in metres. If the midpoint moves, set `pad_shift_closed_m` too and verify the linear interpolation at half motor travel. Check both arms against `j6_to_pad_open_m` and `j6_to_pad_closed_m` in `station_check.json`. |
+| Open fingertips | In `eval.yaml`, `motion.open_fingers` defaults to null. Measure from the unshifted station reference to the outer edges of the open fingertips along tool X and Y (`half_width_m`, `half_depth_m`) and to the tip along +Z (`extension_m`). Set `table_clearance_m` for the station. All four values use metres. |
+
+The controller checks fingertip clearance above the table. Keep `extension_m` unchanged when adjusting only the pad centre.
+
+For an aligned, near-vertical descent with open jaws, the head measures target height and the active wrist measures the drop on both sides. A raised support can shorten the descent to preserve fingertip clearance (`fingertip_support_limit`).
+
+Set `motion.open_fingers.min_overlap_m` to enable shallow-grasp correction (default off, maximum 8 mm). Only a descent immediately followed by a close on the same arm in one batch qualifies. The evaluator reuses recorded frames. A wrist mask can locate the target when no head mask matches. Both cameras must agree on the target height.
+
+The lowest fingertip should clear the support and reach the requested overlap below the visible top. A raised surface on both sides takes priority over the table. A table fallback requires consistent evidence on both sides and room below the planned tip. Extra descent is bounded by the vertical distance from the grasp TCP to the lowest tip. If the correction is too large or support is uncertain, the requested height is retained subject to table clearance. `fingertip_grasp_overlap` reports a target adjustment without confirming contact.
 
 Check at least three non-collinear table marks near the centre and edges. Sample `array[row, col]` in `<camera>_world.npz/00.npz` away from holes and edges. Convert to policy centimetres with `100 * (point_m - origin_m)`.
 
@@ -56,11 +64,12 @@ Check `motion_id` and `timing_ms` in `run.log` for planning, streaming and settl
 
 | Result | What happens next |
 |---|---|
-| `ik_rejected` on approach | For a near-vertical open gripper and a reliable head mask, the evaluator previews lower hovers at 7, 6 and 5 cm above the object. The first reachable pose is a suggestion. A new command is required. |
+| `ik_rejected` on approach | For a near-vertical open gripper and a reliable head mask, the evaluator previews lower hovers at 7, 6 and 5 cm above the object. The first reachable hover is returned as a single `execute_actions` suggestion. Check clearance before retrying. A matching retry prioritizes the verified jaw orientation and previews the path again. |
 | `hover_orientation_restored` | An XYZ-only retry near the suggested hover reuses the previewed orientation. If `approach_orientation_missing` appears, specify the full pose. |
 | `transport_tilt` | After IK rejection during a verified lift or carry, the example tries 5°, 8°, 10° and 12° at the same XYZ with at least 3° joint margin. An explicit orientation gets a suggestion only. An implicit target at least 2 mm below the highest measured carry position restores the prior orientation, independent of the endpoint tolerance. Set `motion.transport_tilts_deg: []` for level loads. |
 | `parallel_jaw_flip` | Symmetric jaws can use a shorter equivalent turn. Only open jaws retry the other orientation on IK rejection. In-place turns with a load keep the requested orientation. Disable `parallel_jaw_symmetry` for direction-sensitive loads. |
 | `start_orientation_restored` | On an open-jaw XYZ return, the start, current and target TCP must be at least 10 cm high. Moving at least 2 cm closer and within 4 cm of the start restores orientation in one move. From 4 to 8 cm restoration is an IK fallback. |
+| `closed_unconfirmed` | The jaws reached the closed endpoint. The batch can continue, but the grasp is unconfirmed. Inspect the latest view and locate the target again before another attempt. |
 | `opening_differs` with `stationary_contact` | The batch can continue to a lift. Verify the object moves with the gripper. A repeated close checks the measured contact without closing again. |
 | `blocked` | The arm stopped short. Contact is unconfirmed. The batch stops. A repeat farther along the same path with the same token sends no motion. Replan from the measured pose. |
 | `max_steps`, `gripper_timeout` or `contact_changed` | The batch stops and the episode can continue. Check the pose, opening and images first. |

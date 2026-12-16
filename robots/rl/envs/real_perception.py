@@ -17,24 +17,46 @@
 from __future__ import annotations
 
 import numpy as np
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 
 from robots.rl import geometry
 from robots.rl.perception import MIN_REGION_POINTS, RecordedPerception
-from robots.rl.sim2real import filter_robust_points
+from robots.rl.sim2real import erode_mask, filter_robust_points
 
 
-def _extent_midpoint(xy: np.ndarray) -> np.ndarray:
-    """Discard distant XY tails without discarding the low end of a ramp."""
-    inner_low, inner_high = np.percentile(xy, [10, 90], axis=0)
-    # Allow an extra half-span on each side. A 5 mm minimum absorbs depth
-    # noise on narrow faces. Keep both axes from the same set of points.
-    pad = np.maximum((inner_high - inner_low) * 0.5, 0.005)
-    left, right = inner_low - pad, inner_high + pad
-    x, y = xy.T
-    keep = (x >= left[0]) & (x <= right[0]) & (y >= left[1]) & (y <= right[1])
-    # Partition a private copy, leaving the XYZ samples for geometry untouched.
-    footprint = np.compress(keep, xy, axis=0)
-    low, high = np.percentile(footprint, [5, 95], axis=0, overwrite_input=True)
+def _footprint_center(points: np.ndarray) -> np.ndarray | None:
+    """Use 3D connectivity for membership, original samples for the XY extent."""
+    # A sparse voxel grid avoids building a neighbour graph over every pixel.
+    # 1 cm cells are used only for grouping, never to round the returned pose.
+    cells = np.floor(points / 0.010).astype(np.int64)
+    cells -= cells.min(axis=0)
+    shape = cells.max(axis=0) + 1
+    keys = np.ravel_multi_index(cells.T, shape)
+    occupied, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    grid = np.column_stack(np.unravel_index(occupied, shape))
+
+    # Bound the graph and stop isolated flying pixels from bridging two objects.
+    dense = counts >= len(points) / 1024
+    nodes = grid[dense]
+    if not len(nodes):
+        return None
+    # Bridge small depth holes between faces. Vote by original point count,
+    # so a diffuse background cannot win by occupying more cells.
+    tree = cKDTree(nodes)
+    graph = tree.sparse_distance_matrix(tree, 3, output_type="coo_matrix")
+    _, labels = connected_components(graph, directed=False)
+    support = np.bincount(labels, weights=counts[dense])
+    if support.max() <= len(points) / 2:
+        return None
+    main = nodes[labels == support.argmax()]
+    # Restore sparse samples immediately adjacent to the selected component.
+    if len(main) == len(grid):
+        footprint = points[:, :2]
+    else:
+        keep = cKDTree(main).query(grid)[0] <= 1.5
+        footprint = points[keep[inverse.ravel()], :2]
+    low, high = np.percentile(footprint, [5, 95], axis=0)
     return (low + high) / 2
 
 
@@ -42,6 +64,14 @@ class TabletopPerception(RecordedPerception):
     """Keep the measured surface Z and estimate the footprint of raised objects."""
 
     center_min_height_m = 0.020
+
+    def _mask_for_back_project(
+        self, mask: np.ndarray, z_range_m: list[float] | None
+    ) -> np.ndarray:
+        """Match segment erosion unless the caller selects an explicit height band."""
+        if z_range_m is not None:
+            return mask
+        return erode_mask(mask, self._sim2real_cfg.mask_erode_px)
 
     def _surface_sample(
         self, samples: np.ndarray, z_range_m: list[float] | None = None
@@ -57,20 +87,21 @@ class TabletopPerception(RecordedPerception):
 
         # A densely sampled front wall can cause the per-axis MAD filter to
         # remove most of the top face. Preserve the pre-MAD extent for XY.
-        xy = points[:, :2]
+        unfiltered = points
         cfg = self._sim2real_cfg
         if cfg.robust_point_filter and len(points) >= MIN_REGION_POINTS:
             points = filter_robust_points(
                 points, mad_sigma=cfg.mad_sigma, min_keep=MIN_REGION_POINTS
             )
         z = np.median(points[:, 2])
+        center_xy = None
         table_z = self.coordinates.table_height_m
         if (
             table_z is not None
             and z - table_z >= self.center_min_height_m
             and len(points) >= 20
         ):
-            center_xy = _extent_midpoint(xy)
-        else:
+            center_xy = _footprint_center(unfiltered)
+        if center_xy is None:
             center_xy = np.median(points[:, :2], axis=0)
         return points, np.array([*center_xy, z])

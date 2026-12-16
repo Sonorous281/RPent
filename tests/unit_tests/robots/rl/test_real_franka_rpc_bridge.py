@@ -539,13 +539,52 @@ def test_sloped_surface_uses_full_extent_for_masks_and_boxes(mode):
             "back_project", {"camera": camera, "step": 0, "box": [0, 0, 21, 41]}
         )
 
-        # Segment erodes the mask to columns 1..39. MAD retains 0..39 on re-query.
+        # Mask lookups reuse columns 1..39. Boxes and explicit height bands
+        # still query the raw region, where MAD retains columns 0..39.
+        band = tk.execute_tool(
+            "back_project", {"mask_id": seg.data["mask_id"], "z_range_cm": [0, 20]}
+        )
+        assert mask.data["world_xyz"] == seg.data["world_xyz"]
+        batched = tk.execute_readonly_batch(
+            [("back_project", {"mask_id": seg.data["mask_id"]})]
+        )
+        assert batched[0].data["world_xyz"] == seg.data["world_xyz"]
         y_cm = -10 if mode == "dual" else 20
         np.testing.assert_allclose(seg.data["world_xyz"], [45, y_cm, 14], atol=0.01)
         assert seg.data["top_z_cm"] > 17
-        for result in (mask, box):
+        for result in (band, box):
             np.testing.assert_allclose(
                 result.data["world_xyz"], [44.75, y_cm, 13.9], atol=0.01
+            )
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_separated_background_on_either_side_of_a_slope(sign):
+    # Five of 46 columns are background (10.87%). One pixel of erosion
+    # changes the fraction to 4/44 (9.09%). Both straddle the old P10 cutoff.
+    row, col = np.indices((32, 46))
+    world = np.stack(
+        [0.30 + sign * 0.001 * col, 0.10 + 0.001 * row, 0.05 + 0.001 * col], axis=-1
+    )
+    world[:, 41:, 0] += sign * 0.15
+    rgb = np.zeros((*row.shape, 3), np.uint8)
+    detection = SimpleNamespace(found=True, mask=np.ones(row.shape, bool), box=None)
+    sam = SimpleNamespace(segment=lambda *a, **kw: detection)
+    with closing(
+        build_toolkit_from_config(
+            {"mode": "single"}, task="offline", dry_run=True, sam3_client=sam
+        )
+    ) as tk:
+        tk._primitives.latest_snapshot.cameras["third_person"] = CameraCapture(
+            rgb, rgb, world
+        )
+        seg = tk.execute_tool("segment", {"prompt": "sloped surface"})
+        mask = tk.execute_tool("back_project", {"mask_id": seg.data["mask_id"]})
+        box = tk.execute_tool("back_project", {"step": 0, "box": [0, 0, 32, 46]})
+        assert mask.data["world_xyz"] == seg.data["world_xyz"]
+        for result in (seg, box):
+            np.testing.assert_allclose(
+                result.data["world_xyz"][:2], [30 + sign * 2, 11.55], atol=0.06
             )
 
 

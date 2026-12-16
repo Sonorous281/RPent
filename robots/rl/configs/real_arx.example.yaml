@@ -42,8 +42,13 @@ perception:
   rim_min_inlier_ratio: 0.75
 
 motion:
-  # Optional measured open-finger geometry in the grasp frame, in metres.
+  # Contact-pad centre along tool +Z from the station TCP, in metres.
+  # Leave closed null for a fixed offset, or measure both endpoints.
+  pad_shift_open_m: 0.0
+  pad_shift_closed_m: null
+  # Measure the open-finger envelope from the same unshifted station TCP.
   # Set half_width_m (X), half_depth_m (Y), extension_m (+Z) and table_clearance_m.
+  # Optional min_overlap_m (0 to 0.008) enables bounded pre-close depth correction.
   open_fingers: null
   tcp_recheck_m: 0.008
   # Set [] for orientation-sensitive loads. Only used after a transport IK rejection.

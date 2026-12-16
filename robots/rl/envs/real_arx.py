@@ -16,20 +16,25 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from typing import Any
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from robots.arx5.observation import PoseError, pose_matrix
+from robots.arx5.observation import pose_matrix
 from robots.arx5.thresholds import BASELINE
+from robots.rl.envs.real_arx_common import (
+    ArxPlanning,
+    _Hover,
+    _motion_error,
+    _Move,
+    _Transport,
+)
 from robots.rl.envs.real_arx_rpc import ArxStation
-from robots.rl.envs.real_franka_common import resolve_parallel_jaw_orientation
-from robots.rl.envs.real_perception import TabletopPerception
-from robots.rl.geometry import rpy_of, surface_geometry
-from robots.rl.perception import CameraCapture
+from robots.rl.geometry import rpy_of
 from rpent.tools import ToolResult
 from rpent.utils.logging import get_logger
 
@@ -44,32 +49,50 @@ def _along_path(delta: np.ndarray, direction: np.ndarray) -> bool:
 
 
 @dataclass(frozen=True)
-class _Hover:
-    step: int
-    token: str
-    xyz: np.ndarray
-    tool: np.ndarray
-    flipped: bool
+class _Approach:
+    """Pose choices and state to carry through one preview and execution."""
 
-    def description(self) -> str:
-        branch = "flipped" if self.flipped else "requested"
-        return (
-            f"Z={self.xyz[2] * 100:.2f} cm ({branch} orientation), "
-            f"xyz={(self.xyz * 100).round(2).tolist()} cm, "
-            f"orientation_rpy={rpy_of(self.tool)} rad"
-        )
-
-
-@dataclass(frozen=True)
-class _Transport:
-    upright: np.ndarray
-    tool: np.ndarray
-    target: np.ndarray
-    peak_z: float
+    rotation: np.ndarray
+    tools: tuple[tuple[np.ndarray, str], ...]
+    opening: float
+    measured_open: bool
+    open_jaws: bool
+    transport: _Transport | None
+    restoring_transport: bool
+    restored_hover: _Hover | None
+    pending_hover: _Hover | None
+    adjustment: str
 
 
-class RealArxRLPrimitives(TabletopPerception):
+class RealArxRLPrimitives(ArxPlanning):
     """Use the same station for either active arm or a dual-arm episode."""
+
+    environment_name = "real_arx"
+
+    @classmethod
+    def tool_profile(cls, toolkit, perception):
+        """Keep the standard schema and mark only moves immediately before a close."""
+        from robots.rl.envs import get_env_spec
+        from robots.rl.toolkit import ActionBatch, DualArmBatch
+
+        spec = get_env_spec(cls.environment_name)
+        batch = DualArmBatch if spec.action_kind == "dual_arm" else ActionBatch
+        execute = batch(toolkit).execute_actions
+
+        def run(actions, observe="none"):
+            perception._preclose = (
+                following.action == "set_gripper"
+                and following.opening < 0.5
+                and getattr(move, "arm", None) == getattr(following, "arm", None)
+                for move, following in pairwise(actions)
+                if move.action == "move_to"
+            )
+            try:
+                return execute(actions=actions, observe=observe)
+            finally:
+                perception._preclose = iter(())
+
+        return execute.with_handler(run), (spec.cameras,) * 3
 
     def __init__(
         self,
@@ -81,21 +104,15 @@ class RealArxRLPrimitives(TabletopPerception):
         record_artifacts: bool = False,
         confirm_move_fn: Callable[[str], bool] | None = None,
     ):
-        self.cameras = tuple(env.views)
-        self.coordinates = env.coordinates
-        self.perception = env.perception
-        self.center_min_height_m = env.perception.center_min_height_m
-        self.motion = env.motion
+        self._init_planning(env)
         self._confirm_move_fn = confirm_move_fn
         self._done = False
         self._recording: tuple[dict, dict] | None = None
-        self._hover: dict[str, _Hover] = {}
         self._opened_token: dict[str, str] = {}
         self._stopped_path: dict[str, tuple[str, np.ndarray]] = {}
         self._transport: dict[str, _Transport] = {}
         self._tilt_hint: dict[str, _Transport] = {}
-        self._initial_poses: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-        self._grasp_z: dict[str, float] = {}
+        self._preclose: Iterator[bool] = iter(())
         self._init_perception(
             env=env,
             sam3_client=sam3_client,
@@ -106,77 +123,6 @@ class RealArxRLPrimitives(TabletopPerception):
             segment_min_score=self.perception.segment_min_score,
         )
         self._save_artifact("coordinates.json", self.coordinates.metadata(), None)
-
-    def _mask_metadata(self, cap: CameraCapture, mask: np.ndarray) -> dict:
-        # Use the native mask, before any user-selected height band.
-        edges = {
-            "left": mask[:, 0],
-            "right": mask[:, -1],
-            "top": mask[0],
-            "bottom": mask[-1],
-        }
-        touched = [name for name, edge in edges.items() if edge.any()]
-        depths = cap.depth_m[mask.astype(bool, copy=False)]
-        ratio = float(np.mean(np.isfinite(depths) & (depths > 0)))
-        info = {"mask_edges": touched, "depth_valid_ratio": round(ratio, 4)}
-        if touched or ratio < self.perception.min_mask_depth_ratio:
-            info["geometry_warning"] = "Partial view or sparse depth."
-        return info
-
-    def _mask_surface_sample(
-        self, samples: np.ndarray, metadata: dict, z_range_m: list[float] | None = None
-    ) -> tuple[np.ndarray, np.ndarray | None]:
-        points, center = self._surface_sample(samples, z_range_m)
-        table_z = self.coordinates.table_height_m
-        if (
-            z_range_m is not None
-            or center is None
-            or table_z is None
-            or not self.perception.circular_rim
-            or not 0 <= center[2] - table_z < self.center_min_height_m
-            or len(points) < 100
-        ):
-            return points, center
-
-        # A raised circular lip remains informative even when the camera crops
-        # the far side. Keep the visible surface Z, not the lip height.
-        top = np.percentile(points[:, 2], 95)
-        if not 0.010 <= top - center[2] <= 0.040:
-            return points, center
-        rim = points[np.abs(points[:, 2] - top) <= 0.003]
-        if len(rim) < 50:
-            return points, center
-        from toolkits.geometry.geometry import FitOptions, fit_circle
-
-        rim = rim[np.linspace(0, len(rim) - 1, min(len(rim), 900), dtype=int)]
-        rim[:, 2] = top
-        fit = fit_circle(
-            rim,
-            FitOptions(
-                min_circle_coverage_deg=self.perception.rim_min_arc_deg,
-                min_inlier_ratio=self.perception.rim_min_inlier_ratio,
-                ransac_iterations=96,
-            ),
-        )
-        if not fit.accepted:
-            return points, center
-        xy = np.array(fit.parameters["center"][:2])
-        radius = fit.parameters["radius"]
-        distance = np.linalg.norm(points[:, :2] - xy, axis=1)
-        # Reject rings without a visible floor, disconnected objects and
-        # circles inferred entirely outside the observed surface.
-        bed = points[
-            (distance <= min(0.020, radius / 3))
-            & (np.abs(points[:, 2] - center[2]) < 0.005)
-        ]
-        if (
-            radius < self.perception.rim_min_radius_m
-            or len(bed) < 40
-            or np.percentile(distance, 95) > radius + 0.006
-        ):
-            return points, center
-        metadata["center_method"] = "circular_rim"
-        return points, np.r_[xy, center[2]]
 
     def mark_operator_complete(self, *, success: bool = True) -> None:
         """Only the operator determines whether a physical task succeeded."""
@@ -196,8 +142,14 @@ class RealArxRLPrimitives(TabletopPerception):
             "truncated": self.ended and not self._success,
         }
 
-    def _pose(self, side: str, reading: dict) -> tuple[np.ndarray, np.ndarray]:
-        return self.env.tcp_pose(side, pose_matrix(reading["state"]))
+    def _pose(
+        self, side: str, reading: dict, state: dict | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if state is None:
+            state = reading["state"]
+        return self.env.tcp_pose(
+            side, pose_matrix(state), opening=self.env.opening(reading, state)
+        )
 
     def record_observation(self, **kwargs):
         """Share poses only within one recording. Commands always read a fresh token."""
@@ -206,14 +158,6 @@ class RealArxRLPrimitives(TabletopPerception):
             return super().record_observation(**kwargs)
         finally:
             self._recording = None
-
-    @staticmethod
-    def _opening(reading: dict, state: dict) -> float:
-        closed = reading["gripper_closed_rad"]
-        width = (state["gripper_position_rad"] - closed) / (
-            reading["gripper_open_rad"] - closed
-        )
-        return round(float(np.clip(width, 0, 1)), 3)
 
     def robot_state(self) -> dict:
         """Report grasp poses and normalized measured motor openings."""
@@ -233,7 +177,7 @@ class RealArxRLPrimitives(TabletopPerception):
                     "xyz": self.coordinates.points(xyz).round(4).tolist(),
                     "orientation_rpy": rpy_of(rotation),
                 },
-                "opening": self._opening(reading, reading["state"]),
+                "opening": round(self.env.opening(reading, reading["state"]), 3),
             }
             if len(self.env.active) == 1:
                 result.update(arm_state)
@@ -310,15 +254,27 @@ class RealArxRLPrimitives(TabletopPerception):
                 )
         if not self.env.allow_motion:
             self._done = True
+        return self._action_feedback(
+            side, reading, method, params, result, flipped, adjustment, path
+        )
+
+    def _action_feedback(
+        self,
+        side: str,
+        reading: dict,
+        method: str,
+        params: dict,
+        result: dict,
+        flipped: bool,
+        adjustment: str,
+        path: tuple[np.ndarray, np.ndarray] | None,
+    ) -> ToolResult:
+        """Update contact and blocked-path state from the measured result."""
         data = {"arm": side, "status": "ok" if result["ok"] else "error"}
         if flipped:
             data["reason"] = "parallel_jaw_flip"
         if method == "move_interpolated_pose" and result.get("feedback") is not None:
-            wrist = Rotation.from_quat(params["quaternion_xyzw"])
-            center = np.asarray(params["xyz"]) + wrist.apply(self.env.offset)
-            error = PoseError.measure(
-                result["feedback"], center, wrist, self.env.offset
-            )
+            error = self.env.pose_error(reading, result["feedback"], params)
             data["position_error_m"] = error.tcp_m
             data["rotation_error_rad"] = float(np.deg2rad(error.angle_deg))
         if result["status"] == "completed_within_tolerance":
@@ -333,17 +289,32 @@ class RealArxRLPrimitives(TabletopPerception):
                 data={"arm": side, "status": "partial", "reason": result["status"]}
             )
         if method == "set_gripper" and result["command_sent"]:
+            self._scene_start = self.latest_step + 1
             self._grasp_z.pop(side, None)
             if params["mode"] == "open" and result["ok"] and result["control"]["ready"]:
                 self._opened_token[side] = result["control"]["token"]
             if params["mode"] == "close" and result["status"] == "stationary_contact":
                 feedback = result["feedback"]
-                grasp, tool = self.env.tcp_pose(side, pose_matrix(feedback))
+                grasp, tool = self._pose(side, reading, feedback)
                 # Transport tilt is only available after a top-down grasp.
                 if tool[2, 2] <= -np.cos(np.deg2rad(8)):
                     self._grasp_z[side] = float(grasp[2])
         if method == "set_gripper" and result.get("feedback"):
-            data["opening"] = self._opening(reading, result["feedback"])
+            feedback = result["feedback"]
+            data["opening"] = round(self.env.opening(reading, feedback), 3)
+            if (
+                params["mode"] == "close"
+                and result["ok"]
+                and result["status"] in {"completed", "closed_grasp_unconfirmed"}
+                and abs(
+                    feedback["gripper_position_rad"] - reading["gripper_closed_rad"]
+                )
+                <= BASELINE.gripper_endpoint_rad
+            ):
+                data.update(
+                    grasp_status="closed_unconfirmed",
+                    reason="Jaws reached the closed endpoint. Grasp unconfirmed. Check the latest view and locate the target again before retrying.",
+                )
         if result["status"] == "stationary_contact":
             # Match Franka: measured contact may continue to a lift in this batch.
             data.update(
@@ -363,7 +334,7 @@ class RealArxRLPrimitives(TabletopPerception):
                 start, goal = path
                 travel = goal - start
                 length = np.linalg.norm(travel)
-                measured, _ = self.env.tcp_pose(side, pose_matrix(result["feedback"]))
+                measured, _ = self._pose(side, reading, result["feedback"])
                 remaining = goal - measured
                 if (
                     length > self.motion.tcp_recheck_m
@@ -381,7 +352,7 @@ class RealArxRLPrimitives(TabletopPerception):
                     logger.info(
                         "ARX5 %s stopped short, remaining_xyz_m=%s", side, remaining
                     )
-            if "fingertip_table_limit" in adjustment:
+            if "fingertip_" in adjustment:
                 reason = f"{reason}, {adjustment}"
             data.update(status="partial", reason=reason)
             return ToolResult(data=data)
@@ -391,189 +362,121 @@ class RealArxRLPrimitives(TabletopPerception):
             data["error"] = result["status"]
         return ToolResult(data=data)
 
-    def _matched_top(self, target: np.ndarray) -> float | None:
-        # Only use masks from the current fixed view. A stale or clipped detection
-        # may describe a different object at the requested XY.
-        head = self.cameras[0]
-        tops = []
-        with self._perception_lock:
-            for step, camera, mask in self._masks.values():
-                if step != self.latest_step or camera != head:
-                    continue
-                cap = self.latest_snapshot.cameras[head]
-                if "geometry_warning" in self._mask_metadata(cap, mask):
-                    continue
-                points, center = self._surface_sample(cap.sample_mask(mask))
-                surface = surface_geometry(points, center=center)
-                if surface is None:
-                    continue
-                if np.linalg.norm(target[:2] - surface["world_xyz"][:2]) <= 0.01:
-                    tops.append(surface["top_z_m"])
-        # Repeated segment calls can describe the same object.
-        if not tops or max(tops) - min(tops) > 0.005:
-            return None
-        return max(tops)
+    def _resolve_approach(
+        self, move: _Move, rotation: np.ndarray
+    ) -> _Approach | ToolResult:
+        """Resolve explicit, transport, hover and return orientations in priority order."""
+        side, reading = move.side, move.reading
+        current, target, xyz = move.current, move.requested, move.xyz
+        transport = self._transport.get(side)
+        hint = self._tilt_hint.get(side)
+        if (transport or hint) and not self.env.has_contact(side, reading):
+            self._transport.pop(side, None)
+            self._tilt_hint.pop(side, None)
+            transport = hint = None
+        adjustment = ""
+        restoring_transport = False
+        if move.orientation_rpy is not None:
+            # The model may explicitly accept a suggested tilt or override it.
+            if (
+                hint is not None
+                and np.linalg.norm(hint.target - target) <= 0.001
+                and np.allclose(rotation, hint.tool, atol=0.002)
+            ):
+                transport = replace(hint, tool=rotation)
+            elif transport is not None and not np.allclose(
+                rotation, transport.tool, atol=0.002
+            ):
+                transport = None
+        elif transport is not None:
+            # Track measured height across waypoints, including sub-step descents.
+            # The endpoint recheck tolerance is unrelated to transport direction.
+            peak_z = max(transport.peak_z, float(current[2]))
+            if peak_z - target[2] >= BASELINE.min_step_m:
+                restoring_transport = True
+                rotation = transport.upright
+                adjustment = f"transport_orientation_restored orientation_rpy={rpy_of(rotation)} rad"
+                transport = None
+            else:
+                transport = replace(transport, peak_z=peak_z)
+                rotation = transport.tool
 
-    def _orientation_options(
-        self,
-        side: str,
-        reading: dict,
-        current: np.ndarray,
-        requested: np.ndarray,
-        *,
-        translating: bool,
-        open_jaws: bool,
-    ) -> tuple[tuple[np.ndarray, str], ...]:
-        """Rank jaw-equivalent targets in the same frame for every explicit move."""
-        literal = ((requested, "requested"),)
-        if not self.env.parallel_jaw_symmetry:
-            return literal
-        # Pure in-hand rotation is an intentional change of object orientation.
-        # A partially closed gripper alone does not establish a grasp.
-        if not open_jaws and not (translating and self.env.has_contact(side, reading)):
-            return literal
-        preferred = resolve_parallel_jaw_orientation(current, requested)
-        flipped = not np.allclose(preferred, requested)
-        options = ((preferred, "flipped" if flipped else "requested"),)
-        if open_jaws:
-            alternative = preferred @ np.diag([-1.0, -1.0, 1.0])
-            options += ((alternative, "requested" if flipped else "flipped"),)
-        return options
-
-    def _return_orientation(
-        self, side: str, current: np.ndarray, target: np.ndarray
-    ) -> tuple[np.ndarray, bool] | None:
-        """Use the measured start orientation on a high approach back to this arm's start."""
-        initial = self._initial_poses.get(side)
-        if initial is None or min(current[2], target[2], initial[0][2]) < 0.10:
-            return None
-        origin, tool = initial
-        distance = np.linalg.norm(target - origin)
-        # Only use the outer neighborhood as an alternative for an unreachable
-        # translation. Do not rotate on small adjustments or while leaving home.
-        if (
-            distance > self.motion.return_retry_radius_m
-            or np.linalg.norm(current - origin)
-            < distance + self.motion.return_min_progress_m
+        opening = self.env.opening(reading, reading["state"])
+        measured_open = (
+            abs(reading["state"]["gripper_position_rad"] - reading["gripper_open_rad"])
+            <= BASELINE.gripper_endpoint_rad
+        )
+        open_jaws = measured_open and side not in self._grasp_z
+        # An unrelated rejected preview changes neither the pose nor the token.
+        restored = False
+        pending_hover = None
+        hover = self._hover.get(side)
+        if hover is not None and (
+            hover.step != self.latest_step
+            or hover.token != reading["control"]["token"]
+            or not open_jaws
         ):
-            return None
-        return tool, distance <= self.motion.return_radius_m
-
-    def _preview_lower_hover(
-        self,
-        side: str,
-        reading: dict,
-        target: np.ndarray,
-        tools: tuple[tuple[np.ndarray, str], ...],
-    ) -> str:
-        xyz = self.coordinates.points(target)
-        top = self._matched_top(xyz)
-        if top is None or top <= self.coordinates.table_height_m:
-            return ""
-        for clearance in self.motion.hover_clearances_m:
-            z = round(top + clearance, 4)
-            if z >= xyz[2]:
-                continue
-            candidate = self.coordinates.world_position(np.array([*xyz[:2], z]))
-            if candidate[2] <= 0:
-                continue
-            for tool, branch in tools:
-                flipped = branch == "flipped"
-                self._check_cancelled()
-                params = self.env.wrist_pose(side, candidate, tool, open_jaws=True)
-                plan = self.env.preview_pose(side, reading, **params)
-                status = plan["status"]
-                logger.info(
-                    "ARX5 %s IK preview only, requested_m=%s candidate_z_m=%.4f "
-                    "top_z_m=%.4f flipped=%s status=%s",
-                    side,
-                    xyz.tolist(),
-                    z,
-                    top,
-                    flipped,
-                    status,
+            self._hover.pop(side)
+            hover = None
+        if hover is not None and xyz is not None and move.orientation_rpy is None:
+            match = self.motion.hover_match_m
+            distance = np.linalg.norm(hover.xyz[:2] - xyz[:2])
+            if distance > match:
+                current_xy = self.coordinates.points(current)[:2]
+                if distance < np.linalg.norm(hover.xyz[:2] - current_xy):
+                    pending_hover = hover
+            elif xyz[2] >= hover.xyz[2] - match:
+                rotation = hover.tool
+                restored = True
+                adjustment = (
+                    f"hover_orientation_restored orientation_rpy={rpy_of(rotation)} rad"
                 )
-                if status in ("prepared", "completed"):
-                    hover = _Hover(
-                        self.latest_step,
-                        reading["control"]["token"],
-                        np.array([*xyz[:2], z]),
-                        tool,
-                        flipped,
-                    )
-                    self._hover[side] = hover
-                    return (
-                        f" IK preview passed at the same XY, {hover.description()}."
-                        " Clearance unverified."
-                    )
-                if status != "ik_rejected":
-                    return ""
-        return ""
+                logger.info("ARX5 %s %s at xyz_m=%s", side, adjustment, xyz)
+            elif rotation[2, 2] > -np.cos(np.deg2rad(5)):
+                return _motion_error(
+                    side,
+                    "approach_orientation_missing",
+                    "No motion sent. Current approach is tilted." + hover.retry(),
+                )
 
-    def _preview_transport(
-        self,
-        side: str,
-        reading: dict,
-        current: np.ndarray,
-        target: np.ndarray,
-        upright: np.ndarray,
-    ) -> _Transport | None:
-        """Try the smallest outward tilt that leaves room at the joint limits."""
-        if (
-            not self.motion.transport_tilts_deg
-            or not self.env.parallel_jaw_symmetry
-            or side not in self._grasp_z
-            or not self.env.has_contact(side, reading)
-            or upright[2, 2] > -np.cos(np.deg2rad(self.motion.placement_tilt_deg))
-            or current[2] - target[2] >= BASELINE.min_step_m
-            or np.linalg.norm(target - current) <= 0.005
-        ):
-            return None
-        # Near the pickup surface only an upward lift can change pitch.
-        transit_z = self._grasp_z[side] + 0.040
-        if target[2] <= transit_z or (
-            current[2] <= transit_z
-            and np.linalg.norm(target[:2] - current[:2])
-            > self.motion.placement_xy_tolerance_m
-        ):
-            return None
-        radial = target[:2] - self.env.bases[side][:2, 3]
-        radius = np.linalg.norm(radial)
-        if radius < 1e-6:
-            return None
-        for degrees in self.motion.transport_tilts_deg:
-            angle = np.deg2rad(degrees)
-            direction = np.r_[radial / radius * np.sin(angle), -np.cos(angle)]
-            # Shortest swing of the approach axis without added jaw twist.
-            axis = np.cross(upright[:, 2], direction)
-            sine = np.linalg.norm(axis)
-            if sine < 1e-6:
-                continue
-            tool = (
-                Rotation.from_rotvec(axis * (np.arcsin(sine) / sine)).as_matrix()
-                @ upright
+        tools = ((rotation, "requested"),)
+        if move.orientation_rpy is not None:
+            tools = self._orientation_options(
+                move,
+                rotation,
+                translating=xyz is not None
+                and np.linalg.norm(target - current) > 0.005,
+                open_jaws=open_jaws,
             )
-            self._check_cancelled()
-            plan = self.env.preview_pose(
-                side, reading, **self.env.wrist_pose(side, target, tool)
-            )
-            margin = plan.get("goal_joint_margin_deg")
-            logger.info(
-                "ARX5 %s transport preview tilt_deg=%g goal_joint_margin_deg=%s status=%s",
-                side,
-                degrees,
-                margin,
-                plan["status"],
-            )
-            if plan["status"] == "prepared":
-                if (
-                    margin is not None
-                    and margin >= self.motion.transport_joint_margin_deg
-                ):
-                    return _Transport(upright, tool, target, float(current[2]))
-            elif plan["status"] != "ik_rejected":
-                break
-        return None
+            # A full-pose retry can otherwise try the rejected shorter turn first.
+            if (
+                hover is not None
+                and xyz is not None
+                and len(tools) == 2
+                and np.linalg.norm(hover.xyz - xyz) <= self.motion.hover_match_m
+                and np.allclose(tools[1][0], hover.tool, atol=0.002)
+            ):
+                tools = tools[::-1]
+        elif not restored and open_jaws and xyz is not None:
+            reference = self._return_orientation(move)
+            if reference is not None:
+                return_tool, direct = reference
+                if direct:
+                    tools = ((return_tool, "start"),)
+                elif not np.allclose(rotation, return_tool):
+                    tools += ((return_tool, "start"),)
+        return _Approach(
+            rotation=rotation,
+            tools=tools,
+            opening=opening,
+            measured_open=measured_open,
+            open_jaws=open_jaws,
+            transport=transport,
+            restoring_transport=restoring_transport,
+            restored_hover=hover if restored else None,
+            pending_hover=pending_hover,
+            adjustment=adjustment,
+        )
 
     def move_to(
         self,
@@ -582,6 +485,7 @@ class RealArxRLPrimitives(TabletopPerception):
         arm: str | None = None,
     ) -> ToolResult:
         """Transform an absolute general-frame TCP target into the selected J6 frame."""
+        preclose = next(self._preclose, False)
         if not self.env.allow_motion or self.ended:
             return ToolResult(data={"status": "error", "error": "motion_disabled"})
         side = self._side(arm)
@@ -607,142 +511,48 @@ class RealArxRLPrimitives(TabletopPerception):
             and _along_path(target - current, stopped[1])
         ):
             logger.info("ARX5 %s skipped repeated push, target_m=%s", side, target)
-            return ToolResult(
-                data={
-                    "arm": side,
-                    "status": "error",
-                    "error": "blocked",
-                    "reason": (
-                        "No motion sent. This path previously stopped short. "
-                        "Do not push farther. Replan from the measured pose and images."
-                    ),
-                }
-            )
-
-        transport = self._transport.get(side)
-        hint = self._tilt_hint.get(side)
-        if (transport or hint) and not self.env.has_contact(side, reading):
-            self._transport.pop(side, None)
-            self._tilt_hint.pop(side, None)
-            transport = hint = None
-        adjustment = ""
-        restoring_transport = False
-        if orientation_rpy is not None:
-            # The model may explicitly accept a suggested tilt or override it.
-            if (
-                hint is not None
-                and np.linalg.norm(hint.target - target) <= 0.001
-                and np.allclose(rotation, hint.tool, atol=0.002)
-            ):
-                transport = replace(hint, tool=rotation)
-            elif transport is not None and not np.allclose(
-                rotation, transport.tool, atol=0.002
-            ):
-                transport = None
-        elif transport is not None:
-            # Track measured height across waypoints, including sub-step descents.
-            # The endpoint recheck tolerance is unrelated to transport direction.
-            peak_z = max(transport.peak_z, float(current[2]))
-            if peak_z - target[2] >= BASELINE.min_step_m:
-                restoring_transport = True
-                rotation = transport.upright
-                adjustment = f"transport_orientation_restored orientation_rpy={rpy_of(rotation)} rad"
-                transport = None
-            else:
-                transport = replace(transport, peak_z=peak_z)
-                rotation = transport.tool
-
-        measured_open = (
-            abs(reading["state"]["gripper_position_rad"] - reading["gripper_open_rad"])
-            <= BASELINE.gripper_endpoint_rad
-        )
-        open_jaws = measured_open and side not in self._grasp_z
-        # An unrelated rejected preview changes neither the pose nor the token.
-        restored = False
-        pending_hover = None
-        hover = self._hover.get(side)
-        if hover is not None and (
-            hover.step != self.latest_step
-            or hover.token != reading["control"]["token"]
-            or not open_jaws
-        ):
-            self._hover.pop(side)
-            hover = None
-        if hover is not None and xyz is not None and orientation_rpy is None:
-            match = self.motion.hover_match_m
-            distance = np.linalg.norm(hover.xyz[:2] - xyz[:2])
-            if distance > match:
-                current_xy = self.coordinates.points(current)[:2]
-                if distance < np.linalg.norm(hover.xyz[:2] - current_xy):
-                    pending_hover = hover
-            elif xyz[2] >= hover.xyz[2] - match:
-                rotation = hover.tool
-                restored = True
-                adjustment = (
-                    f"hover_orientation_restored orientation_rpy={rpy_of(rotation)} rad"
-                )
-                logger.info("ARX5 %s %s at xyz_m=%s", side, adjustment, xyz)
-            elif rotation[2, 2] > -np.cos(np.deg2rad(5)):
-                return ToolResult(
-                    data={
-                        "arm": side,
-                        "status": "error",
-                        "error": "approach_orientation_missing",
-                        "reason": "No motion sent. Current approach is tilted. Previewed pose: "
-                        + hover.description()
-                        + ". Clearance unverified.",
-                    }
-                )
-
-        tools = ((rotation, "requested"),)
-        if orientation_rpy is not None:
-            tools = self._orientation_options(
+            return _motion_error(
                 side,
-                reading,
-                current_rotation,
-                rotation,
-                translating=xyz is not None
-                and np.linalg.norm(target - current) > 0.005,
-                open_jaws=open_jaws,
+                "blocked",
+                "No motion sent. This path previously stopped short. "
+                "Do not push farther. Replan from the measured pose and images.",
             )
-        elif not restored and open_jaws and xyz is not None:
-            reference = self._return_orientation(side, current, target)
-            if reference is not None:
-                return_tool, direct = reference
-                if direct:
-                    tools = ((return_tool, "start"),)
-                elif not np.allclose(rotation, return_tool):
-                    tools += ((return_tool, "start"),)
+
+        move = _Move(
+            side, reading, current, current_rotation, target, xyz, orientation_rpy
+        )
+        approach = self._resolve_approach(move, rotation)
+        if isinstance(approach, ToolResult):
+            return approach
+        support, top = self._grasp_surfaces(
+            move, approach.rotation, open_jaws=approach.open_jaws, preclose=preclose
+        )
         failures = []
-        requested = target
-        for tool, branch in tools:
+        for tool, branch in approach.tools:
             self._check_cancelled()
-            target = requested
+            target = move.requested
             limit_note = ""
-            if measured_open and self.motion.open_fingers is not None:
-                floor = self.env.fingertip_floor(tool)
-                if target[2] < floor - 1e-9:
-                    if xyz is None or current[2] - floor < BASELINE.min_step_m:
-                        return ToolResult(
-                            data={
-                                "arm": side,
-                                "status": "error",
-                                "error": "fingertip_table_limit",
-                                "reason": "No motion sent. Lift before changing orientation or translating at the open-finger table limit. Do not descend further.",
-                            }
-                        )
-                    # Only shorten a requested descent. Never silently lift
-                    # the TCP in response to a turn or horizontal move.
-                    target = np.array([*requested[:2], floor])
-                    applied_z = self.coordinates.points(target)[2]
-                    limit_note = (
-                        f"fingertip_table_limit requested_z={xyz[2] * 100:.2f} cm, "
-                        f"target_z={applied_z * 100:.2f} cm. Do not descend further."
-                    )
-            params = self.env.wrist_pose(side, target, tool, open_jaws=measured_open)
-            plan = self.env.preview_pose(side, reading, **params)
+            if approach.measured_open and self.motion.open_fingers is not None:
+                limited = self._fingertip_target(
+                    move,
+                    tool,
+                    approach.opening,
+                    support,
+                    None if branch == "start" else top,
+                )
+                if isinstance(limited, ToolResult):
+                    return limited
+                target, limit_note = limited
+            params, plan = self._preview_pose(
+                move,
+                target,
+                tool,
+                approach.opening,
+                open_jaws=approach.measured_open,
+            )
             status = plan["status"]
             if status in ("prepared", "completed"):
+                adjustment = approach.adjustment
                 if branch == "start":
                     adjustment = (
                         f"start_orientation_restored orientation_rpy={rpy_of(tool)} rad"
@@ -760,8 +570,10 @@ class RealArxRLPrimitives(TabletopPerception):
                     path=(current, target),
                     flipped=branch == "flipped",
                     adjustment=adjustment,
-                    pending_hover=pending_hover if branch == "requested" else None,
-                    transport=transport,
+                    pending_hover=approach.pending_hover
+                    if branch == "requested"
+                    else None,
+                    transport=approach.transport,
                     **params,
                 )
             if status in {"fingertip_table_limit", "fingertip_path_unsupported"}:
@@ -770,14 +582,7 @@ class RealArxRLPrimitives(TabletopPerception):
                     if status == "fingertip_table_limit"
                     else "The arm service needs an update for fingertip path checks."
                 )
-                return ToolResult(
-                    data={
-                        "arm": side,
-                        "status": "error",
-                        "error": status,
-                        "reason": "No motion sent. " + reason,
-                    }
-                )
+                return _motion_error(side, status, "No motion sent. " + reason)
             failures.append(
                 f"{branch} {status} at segment {plan.get('failed_segment', 'n/a')}"
             )
@@ -786,46 +591,25 @@ class RealArxRLPrimitives(TabletopPerception):
         suggestion = ""
         if (
             status == "ik_rejected"
-            and open_jaws
+            and approach.open_jaws
             and side in self._opened_token
             and self._opened_token[side] == reading["control"]["token"]
             and xyz is not None
             and orientation_rpy is None
-            and not restored
+            and approach.restored_hover is None
             and target[2] - current[2] > 2 * self.motion.hover_match_m
             and np.linalg.norm(target[:2] - current[:2]) <= self.motion.hover_match_m
         ):
-            # A long vertical retreat can run out of joint travel. Only
-            # suggest a checked waypoint, never execute a shorter lift here.
-            for fraction in (0.5, 0.25):
-                self._check_cancelled()
-                point = self.coordinates.points(
-                    current + fraction * (target - current)
-                ).round(4)
-                waypoint = self.coordinates.world_position(point)
-                preview = self.env.preview_pose(
-                    side,
-                    reading,
-                    **self.env.wrist_pose(
-                        side, waypoint, current_rotation, open_jaws=True
-                    ),
-                )
-                if preview["status"] == "prepared":
-                    suggestion = (
-                        f" Shorter lift IK preview passed at xyz={(point * 100).round(2).tolist()} cm"
-                        " with unchanged orientation. Clearance unverified."
-                    )
-                    break
-                if preview["status"] != "ik_rejected":
-                    break
+            suggestion = self._preview_shorter_lift(move, target, approach.opening)
         if (
             status == "ik_rejected"
-            and not open_jaws
+            and not approach.open_jaws
             and xyz is not None
-            and not restoring_transport
+            and not approach.restoring_transport
         ):
+            transport = approach.transport
             upright = transport.upright if transport is not None else tool
-            candidate = self._preview_transport(side, reading, current, target, upright)
+            candidate = self._preview_transport(move, target, upright)
             if candidate is not None:
                 rpy = rpy_of(candidate.tool)
                 if orientation_rpy is None:
@@ -836,51 +620,33 @@ class RealArxRLPrimitives(TabletopPerception):
                         path=(current, target),
                         adjustment=f"transport_tilt orientation_rpy={rpy} rad",
                         transport=candidate,
-                        **self.env.wrist_pose(side, target, candidate.tool),
+                        **self.env.wrist_pose(
+                            side, target, candidate.tool, opening=approach.opening
+                        ),
                     )
                 self._tilt_hint[side] = candidate
                 suggestion = (
                     f" Transport IK preview passed at the same XYZ with orientation_rpy={rpy} rad."
                     " Clearance unverified."
                 )
-        if restored and hover is not None:
-            suggestion = " Restored approach failed the new preview."
-            if (
-                status == "ik_rejected"
-                and xyz[2] > hover.xyz[2] + self.motion.hover_match_m
-            ):
-                # A candidate from before a waypoint must pass IK again before
-                # it can be suggested. Never substitute a different height.
-                candidate = self.coordinates.world_position(hover.xyz)
-                preview = self.env.preview_pose(
-                    side,
-                    reading,
-                    **self.env.wrist_pose(side, candidate, hover.tool, open_jaws=True),
-                )
-                if preview["status"] in ("prepared", "completed"):
-                    suggestion += (
-                        " IK preview passed at "
-                        + hover.description()
-                        + ". Clearance unverified."
-                    )
+        if approach.restored_hover is not None:
+            suggestion = self._preview_restored_hover(
+                move, approach.restored_hover, approach.opening, status
+            )
         if (
             status == "ik_rejected"
-            and open_jaws
+            and approach.open_jaws
             and xyz is not None
             and orientation_rpy is not None
-            and rotation[2, 2] <= -np.cos(np.deg2rad(5))
+            and approach.rotation[2, 2] <= -np.cos(np.deg2rad(5))
         ):
-            suggestion = self._preview_lower_hover(side, reading, target, tools)
-        return ToolResult(
-            data={
-                "arm": side,
-                "status": "error",
-                "error": status,
-                "reason": ", ".join(failures)
-                + ". No motion sent."
-                + suggestion
-                + " Replan the pose.",
-            }
+            suggestion = self._preview_lower_hover(move, target, approach.tools)
+        return _motion_error(
+            side,
+            status,
+            ", ".join(failures)
+            + ". No motion sent."
+            + (suggestion or " Replan the pose."),
         )
 
     def set_gripper(self, opening: float, arm: str | None = None) -> ToolResult:
@@ -895,3 +661,9 @@ class RealArxRLPrimitives(TabletopPerception):
             "set_gripper",
             mode="open" if opening >= 0.5 else "close",
         )
+
+
+class RealDualArxRLPrimitives(RealArxRLPrimitives):
+    """Use the dual-arm action schema and camera names."""
+
+    environment_name = "real_dual_arx"

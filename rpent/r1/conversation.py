@@ -76,7 +76,6 @@ class EpisodeConversation:
             for t in self.tools
             if t.get("type") == "function"
         }
-        self._openai_wire_cache: dict[int, tuple[dict[str, Any], ...]] = {}
         if not self.messages:
             self.messages = [
                 opening_message(
@@ -155,16 +154,11 @@ class EpisodeConversation:
 
     def wire_messages(self, *, inline_base64: bool = False) -> list[dict[str, Any]]:
         """Render the active prompt and cache encoded PNGs only while visible."""
-        out = []
-        for msg in self.messages:
-            if inline_base64 and msg.images:
-                key = id(msg)
-                if key not in self._openai_wire_cache:
-                    self._openai_wire_cache[key] = msg.image_wire(inline=True)
-                out.extend(self._openai_wire_cache[key])
-            else:
-                out.extend(msg.wire)
-        return out
+        return [
+            item
+            for msg in self.messages
+            for item in (msg.inline_wire if inline_base64 else msg.wire)
+        ]
 
     def chat_payload(self, *, current_tokens: int | None = None) -> dict[str, Any]:
         """Compact before generation, using the measured prompt length when available."""
@@ -194,10 +188,6 @@ class EpisodeConversation:
         if kept is None:
             return False
         self.messages = kept
-        active_ids = {id(m) for m in self.messages}
-        self._openai_wire_cache = {
-            k: v for k, v in self._openai_wire_cache.items() if k in active_ids
-        }
         return True
 
     def append_assistant(

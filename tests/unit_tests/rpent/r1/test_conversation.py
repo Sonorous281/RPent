@@ -15,10 +15,12 @@
 
 """Tool causality, image history and compaction boundaries for R1."""
 
+import base64
 import io
 import json
 import subprocess
 import sys
+import weakref
 
 import pytest
 from PIL import Image
@@ -123,7 +125,17 @@ def test_tool_errors(name, args, error):
     )
 
 
-def test_compaction_releases_dropped_frames_and_their_encoded_images():
+def test_compaction_releases_dropped_frames_and_reuses_visible_images(monkeypatch):
+    encode = base64.b64encode
+    encoded = 0
+
+    def count_encode(data):
+        nonlocal encoded
+        encoded += 1
+        return encode(data)
+
+    monkeypatch.setattr(base64, "b64encode", count_encode)
+    frames = []
     conv = conversation(
         compaction=CompactionConfig(max_messages=3, keep_messages=2),
     )
@@ -144,10 +156,12 @@ def test_compaction_releases_dropped_frames_and_their_encoded_images():
             text=json.dumps({"step": i}),
             images=[png(i + 1)],
         )
+        frames.append(weakref.ref(conv.messages[-1]))
         assert "data:image/png;base64," in str(conv.wire_messages(inline_base64=True))
         assert "base64" not in str(conv.wire_messages())
     assert conv.images() == [png(0), png(4), png(5)]
-    assert set(conv._openai_wire_cache) == {id(m) for m in conv.messages if m.images}
+    assert encoded == 6  # Opening and five tool frames, each encoded once.
+    assert all(frame() is None for frame in frames[:-2])
 
 
 def test_session_accepts_only_the_online_history_mode():

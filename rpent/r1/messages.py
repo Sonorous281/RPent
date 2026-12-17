@@ -106,6 +106,11 @@ class LogicalMessage:
         """Count patches only when the budget needs them."""
         return sum(map(count_image_tokens, self.images))
 
+    @cached_property
+    def inline_wire(self) -> tuple[dict[str, Any], ...]:
+        """Keep the Base64 payload only for the lifetime of this message."""
+        return self.image_wire(inline=True) if self.images else self.wire
+
     def image_wire(self, *, inline: bool) -> tuple[dict[str, Any], ...]:
         """Replace image slots in order without modifying the original message."""
         images = iter(self.images)

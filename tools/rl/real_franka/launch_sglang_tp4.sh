@@ -27,7 +27,7 @@ TP_SIZE=""
 HOST="127.0.0.1"
 PORT="30122"
 DIST_PORT="31122"
-CONTEXT_LENGTH="65536"
+CONTEXT_LENGTH="131072"
 MEM_FRACTION="0.85"
 MAMBA_FULL_MEMORY_RATIO="${MAMBA_FULL_MEMORY_RATIO:-1.3}"
 MAMBA_CACHE_STRATEGY="${MAMBA_CACHE_STRATEGY:-extra_buffer}"
@@ -50,7 +50,7 @@ Options:
   --host <ADDR>                  Bind host (default: 127.0.0.1; use SSH -L tunnel from robot PC)
   --port <PORT>                  HTTP port (default: 30122; convention: 30100=Base, 30122=V2-RL)
   --dist-port <PORT>             Internal SGLang dist-init port (default: 31122)
-  --context-length <N>           Max context tokens (default: 65536)
+  --context-length <N>           Max context tokens (default: 131072)
   --mem-fraction <F>             --mem-fraction-static (default: 0.85)
   --mamba-full-memory-ratio <F>  --mamba-full-memory-ratio (default: 1.3)
   --mamba-cache-strategy <STR>   Mamba cache strategy (default: extra_buffer; auto-maps to

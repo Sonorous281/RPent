@@ -184,6 +184,7 @@ def _build_sim_cmd(
         ("open_vram_wait_timeout_s", "--open-vram-wait-timeout-s"),
         ("open_oom_retries", "--open-oom-retries"),
         ("open_oom_backoff_s", "--open-oom-backoff-s"),
+        ("execute_rpc_timeout_s", "--execute-rpc-timeout-s"),
         ("render_quality", "--render-quality"),
         ("slots_per_worker", "--slots-per-worker"),
         ("port_base", "--port-base"),

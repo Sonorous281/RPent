@@ -568,8 +568,8 @@ def run_toolkit_episode(
         max_output_retries = int(inf.get("max_output_retries", 1))
         max_parallel_read_calls = int(inf.get("max_parallel_read_calls", 1))
         thinking_enabled = bool(inf.get("thinking", True))
-        temperature = float(inf.get("temperature", 1.0))
-        top_p = float(inf.get("top_p", 0.95))
+        temperature = float(inf.get("temperature", 0.6))
+        top_p = float(inf.get("top_p", 0.90))
         top_k = int(inf.get("top_k", 20))
         raw_seed = inf.get("seed", None)
         seed: int | None = None if raw_seed is None else int(raw_seed)
@@ -581,11 +581,11 @@ def run_toolkit_episode(
             api_key=api_key,
         )
         max_response_tokens = int(inf.get("max_tokens", 8192))
-        context_window = int(inf.get("context_window", 65536))
-        compaction_max_tokens = int(inf.get("compaction_max_tokens", 48000))
-        keep_messages = int(inf.get("keep_messages", 6))
-        keep_recent_images = int(inf.get("keep_recent_images", 2))
-        keep_recent_thinking = int(inf.get("keep_recent_thinking", 2))
+        context_window = int(inf.get("context_window", 131072))
+        compaction_max_tokens = int(inf.get("compaction_max_tokens", 115000))
+        keep_messages = int(inf.get("keep_messages", 10))
+        keep_recent_images = int(inf.get("keep_recent_images", 4))
+        keep_recent_thinking = int(inf.get("keep_recent_thinking", 4))
         preserve_opening_images = bool(inf.get("preserve_opening_images", True))
         compaction_cfg = CompactionConfig(
             strategy="dynamic",

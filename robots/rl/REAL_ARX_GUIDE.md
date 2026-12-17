@@ -6,10 +6,10 @@ Both modes need both arm services and a separate camera service. A snapshot pair
 
 | Mode | Origin | Views | Default turns |
 |---|---|---|---|
-| `--arm left` or `--arm right` | Active mount | `third_person`, `wrist` | 40 |
-| `--arm dual` | Midpoint of mounts | `overview`, `left_wrist`, `right_wrist` | 60 |
+| `--arm left` or `--arm right` | Active mount | `third_person`, `wrist` | 100 |
+| `--arm dual` | Midpoint of mounts | `overview`, `left_wrist`, `right_wrist` | 100 |
 
-ARX5 shares Franka's `run_toolkit_episode` loop. Each turn allows one tool call, up to four sequential actions in `execute_actions` and one output retry. History compaction keeps six messages, two recent images and two recent reasoning turns. A plain-text completion can end the episode as `planner_completed`. The operator judges success.
+ARX5 shares Franka's `run_toolkit_episode` loop. Each turn allows one tool call, up to four sequential actions in `execute_actions` and one output retry. Default inference uses `temperature=0.6`, `top_p=0.90`, `top_k=20`, `context_window=131072` and `compaction_max_tokens=115000`; history compaction keeps ten messages, four recent images and four recent reasoning turns. A plain-text completion can end the episode as `planner_completed`. The operator judges success.
 
 The policy commands the grasp TCP in centimetres along table axes (+X forward, +Y left, +Z up). Roll, pitch and yaw use radians. The confirmation prompt shows J6 relative to the arm base in metres.
 

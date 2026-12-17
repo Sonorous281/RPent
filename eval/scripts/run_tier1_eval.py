@@ -11,8 +11,9 @@ Default GPU layout on an 8-GPU node:
   * Non-Isaac headless EGL/Vulkan environments (libero, liberopro, metaworld, maniskill, robotwin)
     use all 4 sim_gpus[0..3].
 - Adjacent environments sharing a `pool_group` (libero -> liberopro) reuse the same warm SimPool.
-- Drives RPent's `robots.rl.rollout` with exact RUA-R1 unified simulation evaluation defaults:
-  T=1.0, top_p=0.95, top_k=20, keep=6/2/2, max_parallel_read_calls=1, max_output_retries=1,
+- Drives RPent's `robots.rl.rollout` with exact RUA-R1 unified 128K TTS evaluation defaults:
+  T=0.6, top_p=0.90, top_k=20, context_window=131072, compaction_max_tokens=115000, keep=10/4/4,
+  max_turns=100, max_episode_steps=25000, max_parallel_read_calls=1, max_output_retries=1,
   `--save-trajectory`, `--resume`, and automatic infra-retry sweeps until completion.
 """
 
@@ -49,8 +50,8 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "libero",
         "sim_key": "libero",
         "port": 28561,
-        "concurrency": 48,
-        "max_turns": 40,
+        "concurrency": 16,
+        "max_turns": 100,
         "expected": 200,
         "min_valid": 200,
         "health_urls": ["http://127.0.0.1:28561/health"],
@@ -62,8 +63,8 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "libero",
         "sim_key": "libero",
         "port": 28561,
-        "concurrency": 48,
-        "max_turns": 40,
+        "concurrency": 16,
+        "max_turns": 100,
         "expected": 780,
         "min_valid": 780,
         "health_urls": ["http://127.0.0.1:28561/health"],
@@ -75,8 +76,8 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "metaworld",
         "sim_key": "metaworld",
         "port": 28565,
-        "concurrency": 48,
-        "max_turns": 40,
+        "concurrency": 14,
+        "max_turns": 100,
         "expected": 275,
         "min_valid": 275,
         "health_urls": ["http://127.0.0.1:28565/health"],
@@ -88,8 +89,8 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "maniskill",
         "sim_key": "maniskill",
         "port": 28567,
-        "concurrency": 48,
-        "max_turns": 40,
+        "concurrency": 14,
+        "max_turns": 100,
         "expected": 220,
         "min_valid": 220,
         "health_urls": ["http://127.0.0.1:28567/health"],
@@ -101,8 +102,8 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "robopaint",
         "sim_key": "robopaint",
         "port": 28566,
-        "concurrency": 24,
-        "max_turns": 80,
+        "concurrency": 16,
+        "max_turns": 100,
         "expected": 30,
         "min_valid": 30,
         "health_urls": [
@@ -117,8 +118,8 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "robotwin",
         "sim_key": "robotwin",
         "port": 28562,
-        "concurrency": 48,
-        "max_turns": 40,
+        "concurrency": 14,
+        "max_turns": 100,
         "expected": 250,
         "min_valid": 249,
         "health_urls": ["http://127.0.0.1:28562/health"],
@@ -130,8 +131,8 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "robolab",
         "sim_key": "robolab",
         "port": 28564,
-        "concurrency": 30,
-        "max_turns": 40,
+        "concurrency": 16,
+        "max_turns": 100,
         "expected": 240,
         "min_valid": 240,
         "health_urls": ["http://127.0.0.1:28564/health"],
@@ -143,8 +144,8 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "robodojo",
         "sim_key": "robodojo",
         "port": 28563,
-        "concurrency": 27,
-        "max_turns": 60,
+        "concurrency": 18,
+        "max_turns": 100,
         "expected": 270,
         "min_valid": 270,
         "health_urls": ["http://127.0.0.1:28563/health"],
@@ -156,8 +157,8 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "robouniverse",
         "sim_key": "robouniverse",
         "port": 28568,
-        "concurrency": 42,
-        "max_turns": 50,
+        "concurrency": 18,
+        "max_turns": 100,
         "expected": 200,
         "min_valid": 200,
         "health_urls": ["http://127.0.0.1:28568/health"],
@@ -426,7 +427,7 @@ def ensure_sglang(
     draft_model_path: str,
     sglang_python: Path,
     sglang_gpus: tuple[int, ...] = (4, 5, 6, 7),
-    context_window: int = 65536,
+    context_window: int = 131072,
     restart: bool = False,
 ) -> None:
     models_url = f"http://127.0.0.1:{port}/v1/models"
@@ -625,13 +626,15 @@ def run_rollout_env(
     worker_cap: int | None = None,
     seed: int | None = None,
     limit: int | None = None,
-    context_window: int = 65536,
-    compaction_max_tokens: int = 48000,
-    keep_messages: int = 6,
-    keep_recent_images: int = 2,
-    keep_recent_thinking: int = 2,
-    top_p: float = 0.95,
+    context_window: int = 131072,
+    compaction_max_tokens: int = 115000,
+    keep_messages: int = 10,
+    keep_recent_images: int = 4,
+    keep_recent_thinking: int = 4,
+    temperature: float = 0.6,
+    top_p: float = 0.90,
     top_k: int = 20,
+    max_episode_steps: int = 25000,
     max_parallel_read_calls: int = 1,
     max_sweeps: int = 4,
 ) -> int:
@@ -704,8 +707,10 @@ def run_rollout_env(
             str(concurrency),
             "--max-turns",
             str(max_turns),
+            "--max-episode-steps",
+            str(max_episode_steps),
             "--temperature",
-            "1.0",
+            str(temperature),
             "--top-p",
             str(top_p),
             "--top-k",
@@ -738,7 +743,7 @@ def run_rollout_env(
             "--save-trajectory",
             "--resume",
             "--request-timeout-s",
-            "900",
+            "1800" if env_name == "robouniverse" else "900",
         ]
         if seed is not None:
             cmd.extend(["--seed", str(seed)])
@@ -838,44 +843,56 @@ def main() -> None:
     parser.add_argument(
         "--context-window",
         type=int,
-        default=65536,
-        help="SGLang & rollout context window (default: 65536)",
+        default=131072,
+        help="SGLang & rollout context window (default: 131072)",
     )
     parser.add_argument(
         "--compaction-max-tokens",
         type=int,
-        default=48000,
-        help="Dynamic compaction token threshold (default: 48000)",
+        default=115000,
+        help="Dynamic compaction token threshold (default: 115000)",
     )
     parser.add_argument(
         "--keep-messages",
         type=int,
-        default=6,
-        help="Dynamic compaction keep_messages forwarded to rollout.py (default: 6)",
+        default=10,
+        help="Dynamic compaction keep_messages forwarded to rollout.py (default: 10)",
     )
     parser.add_argument(
         "--keep-recent-images",
         type=int,
-        default=2,
-        help="Dynamic compaction keep_recent_images forwarded to rollout.py (default: 2)",
+        default=4,
+        help="Dynamic compaction keep_recent_images forwarded to rollout.py (default: 4)",
     )
     parser.add_argument(
         "--keep-recent-thinking",
         type=int,
-        default=2,
-        help="Dynamic compaction keep_recent_thinking forwarded to rollout.py (default: 2)",
+        default=4,
+        help="Dynamic compaction keep_recent_thinking forwarded to rollout.py (default: 4)",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=0.6,
+        help="Sampling temperature forwarded to rollout.py (default: 0.6)",
     )
     parser.add_argument(
         "--top-p",
         type=float,
-        default=0.95,
-        help="Sampling top_p forwarded to rollout.py (default: 0.95)",
+        default=0.90,
+        help="Sampling top_p forwarded to rollout.py (default: 0.90)",
     )
     parser.add_argument(
         "--top-k",
         type=int,
         default=20,
         help="Sampling top_k forwarded to rollout.py (default: 20)",
+    )
+    parser.add_argument(
+        "--max-episode-steps",
+        type=int,
+        default=25000,
+        help="Simulator step cap forwarded to rollout.py (default: 25000)",
     )
     parser.add_argument(
         "--max-parallel-read-calls",
@@ -965,8 +982,10 @@ def main() -> None:
                 keep_messages=args.keep_messages,
                 keep_recent_images=args.keep_recent_images,
                 keep_recent_thinking=args.keep_recent_thinking,
+                temperature=args.temperature,
                 top_p=args.top_p,
                 top_k=args.top_k,
+                max_episode_steps=args.max_episode_steps,
                 max_parallel_read_calls=args.max_parallel_read_calls,
             )
             log(f"[{env_name}] Finished: {done}/{target}")

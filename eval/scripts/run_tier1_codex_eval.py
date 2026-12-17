@@ -9,8 +9,7 @@ frozen 9-environment, 2,465-episode (2,464 valid) zero-leakage RPent ``rua-r1`` 
 Locked protocol defaults (aligned with RPent ``rua-r1`` / ``harness-v2-rl``):
 - ``--effort xhigh``
 - ``--max-output-tokens 8192`` (single-turn output > 8192 fails episode as ``response_truncated``)
-- Per-environment ``max_turns``: ``40`` (libero, liberopro, metaworld, maniskill, robotwin, robolab),
-  ``50`` (robouniverse), ``60`` (robodojo), ``80`` (robopaint)
+- Per-environment ``max_turns``: ``100`` across all 9 simulation environments (aligned with ``robots/rl/envs/registry.py``)
 - Strict single-tool-per-turn RPent protocol (``max_actions_per_call=4``,
   ``max_parallel_read_calls=1``, ``max_output_retries=1``, ``enforce_seen_views=False``)
 - Codex native harness & default context compaction (``272k / ~258k`` for Astra)
@@ -55,7 +54,7 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "libero",
         "sim_key": "libero",
         "port": 28561,
-        "max_turns": 40,
+        "max_turns": 100,
         "expected": 200,
         "min_valid": 200,
         "extra_health_urls": [],
@@ -66,7 +65,7 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "libero",
         "sim_key": "libero",
         "port": 28561,
-        "max_turns": 40,
+        "max_turns": 100,
         "expected": 780,
         "min_valid": 780,
         "extra_health_urls": [],
@@ -77,7 +76,7 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "metaworld",
         "sim_key": "metaworld",
         "port": 28565,
-        "max_turns": 40,
+        "max_turns": 100,
         "expected": 275,
         "min_valid": 275,
         "extra_health_urls": [],
@@ -88,7 +87,7 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "maniskill",
         "sim_key": "maniskill",
         "port": 28567,
-        "max_turns": 40,
+        "max_turns": 100,
         "expected": 220,
         "min_valid": 220,
         "extra_health_urls": [],
@@ -99,7 +98,7 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "robopaint",
         "sim_key": "robopaint",
         "port": 28566,
-        "max_turns": 80,
+        "max_turns": 100,
         "expected": 30,
         "min_valid": 30,
         "extra_health_urls": ["http://127.0.0.1:28569/health"],
@@ -110,7 +109,7 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "robotwin",
         "sim_key": "robotwin",
         "port": 28562,
-        "max_turns": 40,
+        "max_turns": 100,
         "expected": 250,
         "min_valid": 249,
         "extra_health_urls": [],
@@ -121,7 +120,7 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "robolab",
         "sim_key": "robolab",
         "port": 28564,
-        "max_turns": 40,
+        "max_turns": 100,
         "expected": 240,
         "min_valid": 240,
         "extra_health_urls": [],
@@ -132,7 +131,7 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "robodojo",
         "sim_key": "robodojo",
         "port": 28563,
-        "max_turns": 60,
+        "max_turns": 100,
         "expected": 270,
         "min_valid": 270,
         "extra_health_urls": [],
@@ -143,7 +142,7 @@ ENV_SPECS: dict[str, dict[str, Any]] = {
         "pool_group": "robouniverse",
         "sim_key": "robouniverse",
         "port": 28568,
-        "max_turns": 50,
+        "max_turns": 100,
         "expected": 200,
         "min_valid": 200,
         "extra_health_urls": [],
@@ -554,7 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-turns",
         type=int,
         default=None,
-        help="Optional global max-turns override (default: env-specific 40/50/60/80)",
+        help="Optional global max-turns override (default: 100 across all 9 environments)",
     )
     p.add_argument(
         "--max-parallel-read-calls",

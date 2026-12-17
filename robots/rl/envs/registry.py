@@ -836,7 +836,7 @@ class EnvSpec:
     backend_cls: type[WorkerBackend]
     refresh_coords_before_action: bool = False
     merge_action_result_fields: bool = True
-    default_max_turns: int = 40
+    default_max_turns: int = 100
     pre_serve_check: Callable[[], None] | None = None
     finalize_on_exit: bool = False
     custom_system_prompt: bool = False
@@ -866,10 +866,11 @@ def register_env(spec: EnvSpec) -> EnvSpec:
 def default_max_turns(environment: str) -> int:
     """Return the default max turns for ``environment``.
 
-    Aligned with online RL ``async_base.yaml``: 80 for RoboPaint, 60 for
-    RoboDojo and RealDualArx, 50 for RoboUniverse and RealDualFranka, 40 for all others.
+    Unified RUA-R1 TTS evaluation default: 100 turns across all simulation and
+    real-robot environments (online RL training configs override per-env turn
+    budgets explicitly in RLinf YAMLs).
     """
-    return int(DEFAULT_MAX_TURNS.get(environment, 40))
+    return int(DEFAULT_MAX_TURNS.get(environment, 100))
 
 
 def get_env_spec(environment: str) -> EnvSpec:
@@ -939,7 +940,7 @@ for _spec in (
         primitives_module="robots.rl.envs.robodojo",
         primitives_cls_name="RoboDojoRLPrimitives",
         backend_cls=RoboDojoBackend,
-        default_max_turns=60,
+        default_max_turns=100,
     ),
     EnvSpec(
         name="metaworld",
@@ -989,7 +990,7 @@ for _spec in (
         primitives_module="robots.rl.envs.robouniverse",
         primitives_cls_name="RoboUniverseRLPrimitives",
         backend_cls=RoboUniverseBackend,
-        default_max_turns=50,
+        default_max_turns=100,
         finalize_on_exit=True,
         custom_system_prompt=False,
     ),
@@ -1015,7 +1016,7 @@ for _spec in (
         default_vram_policy_gb=(0.0, 0.0),
         primitives_module="robots.rl.envs.real_arx",
         primitives_cls_name="RealDualArxRLPrimitives",
-        default_max_turns=60,
+        default_max_turns=100,
         backend_cls=RealArxBackend,
     ),
     EnvSpec(
@@ -1041,7 +1042,7 @@ for _spec in (
         primitives_module="robots.rl.envs.real_dual_franka",
         primitives_cls_name="RealDualFrankaRLPrimitives",
         backend_cls=RealDualFrankaBackend,
-        default_max_turns=50,
+        default_max_turns=100,
     ),
     EnvSpec(
         name="robopaint",
@@ -1054,7 +1055,7 @@ for _spec in (
         primitives_module="robots.rl.envs.robopaint",
         primitives_cls_name="RoboPaintRLPrimitives",
         backend_cls=RoboPaintBackend,
-        default_max_turns=80,
+        default_max_turns=100,
     ),
 ):
     register_env(_spec)

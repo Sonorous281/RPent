@@ -1,6 +1,6 @@
 # Real-Franka Deployment Scripts (`tools/rl/real_franka`)
 
-Sanitized, ready-to-use shell wrappers for serving `Qwen3.8-27B` V2 RL checkpoints (or `Base`) via TP=4 SGLang and running zero-shot single-arm or dual-arm Franka Research 3 + Robotiq 2F-85 trials under the **`rpent-harness-v2`** unified eval protocol (`max_parallel_read_calls=1`, `max_turns=40` single / `50` dual, `max_tokens=8192`, `temperature=1.0`, `top_p=0.95`, `top_k=20`, `keep=6/2/2`).
+Sanitized, ready-to-use shell wrappers for serving `Qwen3.8-27B` `rua-r1` RL checkpoints (or `Base`) via TP=4 SGLang and running zero-shot single-arm or dual-arm Franka Research 3 + Robotiq 2F-85 trials under the unified **`rua-r1` 128K TTS eval protocol** (`max_parallel_read_calls=1`, `max_turns=100`, `max_tokens=8192`, `context_window=131072`, `compaction_max_tokens=115000`, `keep=10/4/4`, `temperature=0.6`, `top_p=0.90`, `top_k=20`).
 
 ## Scripts
 
@@ -11,7 +11,7 @@ Sanitized, ready-to-use shell wrappers for serving `Qwen3.8-27B` V2 RL checkpoin
 | `start_env_server.sh` | Robot Control PC | Safely restarts `robots.dual_franka.env_server` (or `robots.franka.env_server`) on `--port $RPENT_ENV_PORT` and waits for `env.get_env_meta`. |
 | `check_status.sh` | Robot Control PC | Read-only check of Ray (`6379`), SAM3 (`44879`), RPC (`18081`), VLM endpoints (`30122`/`30100`), and per-arm `joint_health`. |
 | `reset_robot.sh` | Robot Control PC | Opens Robotiq gripper(s) via direct RS-485 (`85 mm`) **before** calling `env.reset()`, then prints `joint_health`. |
-| `run_eval.sh` | Robot Control PC | Runs `tools/rl/run_real_franka.py` with `--model <v2-s80\|base>`, `--max-parallel-read-calls 1`, unified default `--max-response-tokens 8192`, `--arm <right\|left\|dual>` (auto `max_turns`: `40` single / `50` dual), unified sampling (`T=1.0, top_p=0.95, top_k=20`), and `--reset`. |
+| `run_eval.sh` | Robot Control PC | Runs `tools/rl/run_real_franka.py` with `--model <v2-s80\|base>`, `--max-parallel-read-calls 1`, unified default `--max-response-tokens 8192`, `--arm <right\|left\|dual>` (unified `max_turns=100`, `context_window=131072`, `compaction_max_tokens=115000`, `keep=10/4/4`), unified sampling (`T=0.6, top_p=0.90, top_k=20`), and `--reset`. |
 
 ## Quickstart
 
@@ -25,7 +25,7 @@ bash tools/rl/real_franka/launch_sglang_tp4.sh \
   --model-name Qwen3.8-27B-V2-Stage1-Step80 \
   --gpus 4,5,6,7 --port 30122 --dist-port 31122
 
-# (Optional) Serve Qwen3.8-27B-Base on GPUs 0-3 (port 30100, 96k context)
+# (Optional) Serve Qwen3.8-27B-Base on GPUs 0-3 (port 30100, default 128K context)
 bash tools/rl/real_franka/launch_sglang_tp4.sh \
   --python /opt/venv/reason/bin/python \
   --model-path /path/to/Qwen3.8-27B \
@@ -58,7 +58,7 @@ bash tools/rl/real_franka/run_eval.sh \
   --config /path/to/rl_single_right.yaml \
   --task "Pick up the red cube and place it onto the white plate."
 
-# Evaluate V2 RL checkpoint (single right arm, 3-tier parallel=8, 8192 tok/turn, max_turns=40)
+# Evaluate RL checkpoint (single right arm, unified 128K TTS defaults: T=0.6, top_p=0.90, top_k=20, 8192 tok/turn, max_turns=100)
 bash tools/rl/real_franka/run_eval.sh \
   --model v2-s80 --arm right --reset \
   --config /path/to/rl_single_right.yaml \

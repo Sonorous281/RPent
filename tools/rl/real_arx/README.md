@@ -72,7 +72,7 @@ arx_eval --observe-only
 
 `--check` prints the settings offline. With a model URL, `--observe-only` stops before the first action. Check the effective settings in `experiment.json`.
 
-For another batch, copy `eval.yaml` to `$RIG/eval-b.yaml`, edit the copy and run `arx_eval --config "$RIG/eval-b.yaml" --check`. Each file contains the full evaluation settings. The `station` path is relative to the selected file. Command-line flags override individual settings. `--model` accepts a `model_aliases` key or a served ID. `--model-name` takes precedence. The default limit is 40 turns for one arm and 60 for two.
+For another batch, copy `eval.yaml` to `$RIG/eval-b.yaml`, edit the copy and run `arx_eval --config "$RIG/eval-b.yaml" --check`. Each file contains the full evaluation settings. The `station` path is relative to the selected file. Command-line flags override individual settings. `--model` accepts a `model_aliases` key or a served ID. `--model-name` takes precedence. Unified `rua-r1` 128K TTS evaluation defaults apply (`temperature=0.6`, `top_p=0.90`, `top_k=20`, `max_tokens=8192`, `context_window=131072`, `compaction_max_tokens=115000`, `keep=10/4/4`, `max_parallel_read_calls=1`, `max_turns=100` for both single and dual arm).
 
 After verification, restart the active arm services with `--enable-motion`. The optional `--path-speed-m-s` limit ranges from 0.046 (default) to 0.080 m/s. For joint home, also pass `--enable-joint-home`. Preview with `arx_edge robots.arx5.reset --config "$RIG/station.yaml" --arm right`. Check clearance before adding `--execute` to open the gripper and return home.
 

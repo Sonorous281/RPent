@@ -80,20 +80,20 @@ inference:
   max_actions_per_call: 4
   max_parallel_read_calls: 1
   max_output_retries: 1
-  max_turns: null      # Use the default of 40 for one arm or 60 for two.
+  max_turns: null      # Use the unified registry default of 100 turns (single or dual arm).
 
   # Thinking and sampling
   thinking: true
-  temperature: 1.0
-  top_p: 0.95
+  temperature: 0.6
+  top_p: 0.90
   top_k: 20
   seed: null
   max_tokens: 8192
 
   # Dynamic context compaction
-  context_window: 65536
-  compaction_max_tokens: 48000
-  keep_messages: 6
-  keep_recent_images: 2
-  keep_recent_thinking: 2
+  context_window: 131072
+  compaction_max_tokens: 115000
+  keep_messages: 10
+  keep_recent_images: 4
+  keep_recent_thinking: 4
   preserve_opening_images: true

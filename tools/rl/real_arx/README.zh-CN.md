@@ -61,7 +61,7 @@ arx_eval --arm dual --capture-only
 
 ## 评测
 
-按 [Franka 评测指南](../real_franka/README.md) 启动 SGLang 和 SAM3。在 `$RIG/eval.yaml` 中填写 `arm`、`task`、`inference.model_url` 和 `inference.sam3_endpoint`。将 `inference.model_name` 设为 `/v1/models` 返回的模型 ID。`--model` 接受 `model_aliases` 中的别名或服务端模型 ID，`--model-name` 优先。单臂默认 40 轮，双臂默认 60 轮。
+按 [Franka 评测指南](../real_franka/README.md) 启动 SGLang（默认 `--context-length 131072`）和 SAM3。在 `$RIG/eval.yaml` 中填写 `arm`、`task`、`inference.model_url` 和 `inference.sam3_endpoint`。将 `inference.model_name` 设为 `/v1/models` 返回的模型 ID。`--model` 接受 `model_aliases` 中的别名或服务端模型 ID，`--model-name` 优先。默认采用统一的 `rua-r1` 128K TTS 评测参数（`temperature=0.6`、`top_p=0.90`、`top_k=20`、`max_tokens=8192`、`context_window=131072`、`compaction_max_tokens=115000`、`keep=10/4/4`、`max_parallel_read_calls=1`，单臂与双臂均默认 `100` 轮）。
 
 ```bash
 arx_eval --check

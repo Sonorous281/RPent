@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Clean CLI runner for Real-Franka zero-shot evaluation under `rpent-harness-v2`
-# (single-tool protocol default max_parallel_read_calls=1,
-# max_turns=40 single / 50 dual, max_tokens=8192, temperature=1.0, top_p=0.95, top_k=20).
+# Clean CLI runner for Real-Franka zero-shot evaluation under `rua-r1`
+# (single-tool protocol default max_parallel_read_calls=1, max_turns=100,
+# max_tokens=8192, context_window=131072, compaction_max_tokens=115000, keep=10/4/4,
+# temperature=0.6, top_p=0.90, top_k=20).
 #
 # Examples:
 #   ./run_eval.sh --model v2-s80 --arm right --reset --config /path/to/rl_single_right.yaml \
@@ -57,10 +58,10 @@ Model selection:
 
 Inference & protocol budgets:
   --max-response-tokens <N>       Turn-level max output tokens (alias: --max-tokens, default: 8192)
-  --max-turns <N>                 Max conversation turns (default: env registry — 40 single, 50 dual)
+  --max-turns <N>                 Max conversation turns (default: env registry — 100 single/dual)
   --max-parallel-read-calls <N>   Parallel segment/back_project cap per turn (default: 1, single-tool RL-aligned)
-  --temperature <T>               Sampling temperature override (default: 1.0)
-  --top-p <P>                     Nucleus sampling top_p override (default: 0.95)
+  --temperature <T>               Sampling temperature override (default: 0.6)
+  --top-p <P>                     Nucleus sampling top_p override (default: 0.90)
   --top-k <K>                     Top-k sampling override for SGLang (default: 20)
   --seed <S>                      Optional sampling seed (default: unset / None)
 
@@ -202,8 +203,8 @@ echo "  Arm mode            : ${ARM_MODE}"
 echo "  Model endpoint      : ${MODEL_NAME} @ ${MODEL_URL}"
 echo "  Max parallel reads  : ${MAX_PARALLEL_READ_CALLS} / turn"
 echo "  Max response tokens : ${MAX_RESPONSE_TOKENS} / turn"
-echo "  Max turns           : ${MAX_TURNS:-auto (40 single / 50 dual)}  (s+Enter=success, f+Enter=stop)"
-echo "  Sampling overrides  : T=${TEMPERATURE:-1.0} top_p=${TOP_P:-0.95} top_k=${TOP_K:-20} seed=${SEED:-none}"
+echo "  Max turns           : ${MAX_TURNS:-auto (100 single / 100 dual)}  (s+Enter=success, f+Enter=stop)"
+echo "  Sampling overrides  : T=${TEMPERATURE:-0.6} top_p=${TOP_P:-0.90} top_k=${TOP_K:-20} seed=${SEED:-none}"
 echo "  Task                : ${TASK}"
 echo "  Output dir          : ${OUTPUT_DIR}"
 echo "============================================================"

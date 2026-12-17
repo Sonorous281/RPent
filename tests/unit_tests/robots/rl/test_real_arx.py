@@ -424,7 +424,7 @@ def test_standalone_trial_and_effective_settings(station, tmp_path, inference_ca
     record = json.loads((output / "experiment.json").read_text())
     assert record["batch"] == "trial" and record["task"] == "CLI task"
     assert record["mode"] == "observe_only"
-    assert record["arm"] == "dual" and record["inference"]["max_turns"] == 60
+    assert record["arm"] == "dual" and record["inference"]["max_turns"] == 100
     assert record["inference"]["sam3_endpoint"] == "http://127.0.0.1:40000"
     assert (
         record["inference"]["temperature"] == 0.7
@@ -579,7 +579,7 @@ def test_served_model_from_yaml_or_cli(station, tmp_path, inference_calls, overr
 
 @pytest.mark.parametrize(
     ("arm", "model", "turns"),
-    [("right", "v2-s80", 40), ("dual", "base", 60), ("dual", "rua-r1-step140", 60)],
+    [("right", "v2-s80", 100), ("dual", "base", 100), ("dual", "rua-r1-step140", 100)],
 )
 @pytest.mark.parametrize("confirm", [False, True])
 def test_v2_episode_and_operator_verdict(
@@ -654,16 +654,16 @@ def test_v2_episode_and_operator_verdict(
     assert rollout["compaction"] == {
         "strategy": "dynamic",
         "max_messages": None,
-        "context_window": 65536,
-        "max_tokens": 48000,
-        "keep_messages": 6,
-        "keep_recent_images": 2,
-        "keep_recent_thinking": 2,
+        "context_window": 131072,
+        "max_tokens": 115000,
+        "keep_messages": 10,
+        "keep_recent_images": 4,
+        "keep_recent_thinking": 4,
         "preserve_opening_images": True,
     }
     assert rollout["sampling"] == {
-        "temperature": 1.0,
-        "top_p": 0.95,
+        "temperature": 0.6,
+        "top_p": 0.90,
         "top_k": 20,
         "seed": None,
     }

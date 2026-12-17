@@ -499,14 +499,14 @@ class CompactionConfig:
     """History compaction settings supporting ``base`` sliding window and ``dynamic`` pruning."""
 
     max_messages: int | None = 80
-    keep_messages: int = 6
+    keep_messages: int = 10
     context_window: int | None = 262144
     max_fraction: float | None = 0.7
     max_tokens: int | None = None
     preserve_first_user_message: bool = True
     strategy: Literal["base", "dynamic"] = "base"
-    keep_recent_images: int = 2
-    keep_recent_thinking: int = 2
+    keep_recent_images: int = 4
+    keep_recent_thinking: int = 4
     preserve_opening_images: bool = True
 
     @classmethod
@@ -522,7 +522,7 @@ class CompactionConfig:
         raw_max_tokens = data.get("max_tokens")
         return cls(
             max_messages=(None if raw_max_messages is None else int(raw_max_messages)),
-            keep_messages=int(data.get("keep_messages", 6)),
+            keep_messages=int(data.get("keep_messages", 10)),
             context_window=(
                 None if raw_context_window is None else int(raw_context_window)
             ),
@@ -534,8 +534,8 @@ class CompactionConfig:
                 data.get("preserve_first_user_message", True)
             ),
             strategy=strategy,  # type: ignore[arg-type]
-            keep_recent_images=int(data.get("keep_recent_images", 2)),
-            keep_recent_thinking=int(data.get("keep_recent_thinking", 2)),
+            keep_recent_images=int(data.get("keep_recent_images", 4)),
+            keep_recent_thinking=int(data.get("keep_recent_thinking", 4)),
             preserve_opening_images=bool(data.get("preserve_opening_images", True)),
         )
 

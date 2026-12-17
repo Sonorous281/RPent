@@ -50,6 +50,7 @@ simulators:
     min_free_vram_gb: 3.5
     open_est_vram_gb: 2.2
     open_vram_wait_timeout_s: 180.0
+    execute_rpc_timeout_s: 1800
     startup_timeout_s: 1800
     assets_path: /dev/shm/rpent_eval/assets/robouniverse/data
     sam3_endpoint: http://127.0.0.1:28520
@@ -65,7 +66,8 @@ simulators:
       OMP_NUM_THREADS: "2"
       RPENT_RENDER_QUALITY: fast
       RPENT_WORKER_READY_TIMEOUT_S: "600"
-      RPENT_EXECUTE_RPC_TIMEOUT_S: "600"
+      RPENT_EXECUTE_RPC_TIMEOUT_S: "1800"
+      RPENT_ROBOUNIVERSE_GRADING_TIMEOUT_S: "1800"
       ROBOUNIVERSE_DATA_ROOT: /dev/shm/rpent_eval/assets/robouniverse/data
       ROBOUNIVERSE_RLINF_ROOT: /dev/shm/rpent_eval/assets/robouniverse/rlinf-1935
       ROBOUNIVERSE_SIM_PYTHON: /dev/shm/rpent_eval/envs/robolab/bin/python

@@ -2,7 +2,7 @@
 
 Authoritative, deterministic, zero-leakage simulation evaluation suite for **`RUA-R1`** (`RPent` branch `rua-r1`, strictly aligned with the `harness-v2-rl` workflow).
 
-Every released HuggingFace checkpoint (`Qwen3.8-27B` Base, Stage 1 RL `step65`, Stage 2 RL `step120`, or any compatible VLM served via OpenAI-compatible SGLang) is evaluated under one locked decoding, compaction, tool-protocol, and benchmark specification across **9 embodied manipulation benchmarks (2,465 scheduled / 2,464 valid episodes per model)**.
+Every released HuggingFace checkpoint (`Qwen3.8-27B` Base, Stage 1 RL `step65`, Stage 2 RL `step120` / `step200`, Stage 3 RL, or any compatible VLM served via OpenAI-compatible SGLang) is evaluated under one locked **128K TTS (`T=0.6, top_p=0.90, top_k=20, 128K/115K, keep=10/4/4, max_turns=100, max_episode_steps=25000`)** specification across **9 embodied manipulation benchmarks (2,465 scheduled / 2,464 valid episodes per model)**.
 
 ---
 
@@ -13,7 +13,8 @@ All nine frozen benchmark manifests (`*.jsonl`) and their SHA-256 + anti-leakage
 ```text
 eval/
 ├── README.md                                  # This specification (protocol, all 9 benchmarks, reproduction)
-├── EXPERIMENTS.md                             # Official 9-environment evaluation ledger
+├── EXPERIMENTS.md                             # Official 9-environment evaluation ledger (128K TTS standard)
+├── archive/EXPERIMENTS_v1_ctx64k_t10.md       # Archived v1 64K / T=1.0 / keep=6/2/2 4-checkpoint ledger
 ├── CODEX_EVAL.md                              # Optional Codex subscription eval guide (EN)
 ├── CODEX_EVAL.zh-CN.md                        # Optional Codex subscription eval guide (ZH)
 ├── benchmarks/tier1/
@@ -35,7 +36,7 @@ eval/
 │   ├── simpool_robopaint.yaml                 # #9 RoboPaint: GPU [3] 24w Unity Xorg + GPU [2] DINOv2/SigLIP reward
 │   ├── simpool_robotwin.yaml                  # #6 RoboTwin: GPUs [0..3] 80w + CuRobo [0..3] + SAM3 [2,3]
 │   ├── simpool_robolab.yaml                   # #3 RoboLab: Strict isolation GPUs [0,1,2] 30w Isaac + GPU [3] SAM3
-│   ├── simpool_robodojo.yaml                  # #4 RoboDojo: Strict isolation GPUs [0,1,2] 27w Isaac + GPU [3] SAM3
+│   ├── simpool_robodojo.yaml                  # #4 RoboDojo: Strict isolation GPUs [0,1,2] 18w Isaac + GPU [3] SAM3
 │   └── simpool_robouniverse.yaml              # #5 RoboUniverse: Strict isolation GPUs [0,1,2] 42w Isaac + GPU [3] SAM3
 └── scripts/
     ├── stage_eval_node.sh                     # Idempotent /dev/shm/rpent_eval staging for all 9 venvs & assets
@@ -55,16 +56,16 @@ All simulation evaluations (`eval/scripts/run_tier1_eval.py` and `python -m robo
 
 | Parameter | Value | Rule / Rationale |
 |---|---:|---|
-| `temperature` | `1.0` | Official Qwen3.8 Thinking Mode decoding |
-| `top_p` | `0.95` | **Unified eval default** (outperforms RL `top_p=1.0`, reduces truncation & turn waste) |
+| `temperature` | `0.6` | **Unified 128K TTS eval default** (sharper, more reliable multi-step manipulation than `1.0`) |
+| `top_p` | `0.90` | **Unified 128K TTS eval default** (pairs with `T=0.6` to reduce noisy action drift & turn waste) |
 | `top_k` | `20` | **Unified eval default** (do NOT use RL exploration `top_k=-1`) |
 | `seed` | `None` | Unseeded evaluation (override optionally via `--seed`) |
-| `thinking` | `True` | Reasoning enabled (`<think>...</think>`, `--reasoning-parser qwen3`) |
+| `thinking` | `True` | Reasoning enabled (`<think>...</think>`, `--reasoning-parser qwen3`, Qwen3.8 default `reasoning_effort=xhigh`) |
 | `max_tokens` | `8192` | Per-turn completion token budget (`finish_reason="length"` terminates immediately) |
-| `context_window` | `65536` | SGLang `--context-length 65536` |
+| `context_window` | `131072` | SGLang `--context-length 131072` (eliminates mid-episode memory loss across 100-turn trajectories) |
 | `dtype` | `bfloat16` | SGLang `TP=4`, FA3 attention (`--attention-backend fa3 --mm-attention-backend fa3`), fast image processor, `mamba_full_memory_ratio=1.3`, `mamba_radix_cache_strategy=extra_buffer`, `NEXTN` MTP |
 
-### 2.2 Workflow, Tool Protocol & Dynamic Compaction (`harness-v2-rl`)
+### 2.2 Workflow, Tool Protocol & Dynamic Compaction (`rua-r1`)
 
 | Parameter | Value | Rule / Rationale |
 |---|---:|---|
@@ -74,20 +75,18 @@ All simulation evaluations (`eval/scripts/run_tier1_eval.py` and `python -m robo
 | `enforce_seen_views` | `False` | Disabled (strictly matches `harness-v2-rl` RL workflow) |
 | `include_jaw_mm` | `True` | Include calibrated parallel-jaw opening in millimetres in robot state |
 | `context_management` | `dynamic` | Exact Qwen3.8 HF tokenizer threshold compaction |
-| `compaction_max_tokens` | `48000` | Trigger compaction when prompt tokens reach 48,000 |
-| `keep_messages` | `6` | Retain last 6 logical messages across compaction |
-| `keep_recent_images` | `2` | Retain images from the 2 most recent visual messages |
-| `keep_recent_thinking` | `2` | Retain `<think>` blocks from the 2 most recent assistant turns |
+| `compaction_max_tokens` | `115000` | Trigger compaction when prompt tokens reach 115,000 (keeps ~16K headroom under 131,072) |
+| `keep_messages` | `10` | Retain last 10 logical messages across compaction |
+| `keep_recent_images` | `4` | Retain images from the 4 most recent visual messages |
+| `keep_recent_thinking` | `4` | Retain `<think>` blocks from the 4 most recent assistant turns |
 | `preserve_opening_images` | `True` | Always preserve step-0 opening scene images |
 
-### 2.3 Per-Environment Turn Budgets & Render Quality
+### 2.3 Turn Budgets, Step Caps, Render Quality & 128K KV Concurrency
 
 - `render_quality`: `fast` (matches RL training cameras & resolutions).
-- Per-environment `max_turns` (`robots/rl/envs/registry.py` `default_max_turns`):
-  - **`40`**: `libero`, `liberopro`, `metaworld`, `maniskill`, `robotwin`, `robolab`
-  - **`50`**: `robouniverse`
-  - **`60`**: `robodojo`
-  - **`80`**: `robopaint`
+- **Unified `max_turns = 100`** (`robots/rl/envs/registry.py` `default_max_turns`) across **all 9 simulation environments** (and all 4 real-robot environments `real_franka`, `real_dual_franka`, `real_arx`, `real_dual_arx`).
+- **Unified `max_episode_steps = 25000`** passed to `/sessions/open` (`robotwin` `step_lim` scales to `25000`; `robolab` / `robouniverse` / `robopaint` automatically cap at their native limits via `min`).
+- **128K KV Concurrency Sizing (`TP=4` SGLang)**: Under `131072` context and `max_turns=100`, long multi-image episodes reach `60K–110K` tokens while one `TP=4` H100 SGLang instance (`mem_fraction_static=0.85`, `mamba_full_memory_ratio=1.3`) allocates `~1.39M` KV tokens (`449` Mamba slots). Keep per-server concurrency in the **`14–18` sweet spot** (`libero/liberopro: 16`, `robotwin/metaworld/maniskill: 14`, `robopaint/robolab: 16`, `robodojo/robouniverse: 18`) to preserve `>95%` radix prefix cache hit rates and avoid KV eviction thrashing. When scaling on multi-node clusters, shard JSONLs cleanly with 1 dedicated `TP=4` SGLang server per shard rather than raising per-server concurrency past `20`.
 
 ---
 
@@ -99,15 +98,15 @@ All simulation evaluations (`eval/scripts/run_tier1_eval.py` and `python -m robo
 
 | # | Benchmark | Robot / Simulator | Manifest File | SHA-256 (12) | Episodes | `max_turns` | Anti-Leakage / OOD Status | Official Primary Metrics |
 |---|---|---|---|:---:|---:|---:|---|---|
-| 1 | **LIBERO** | Franka single-arm (MuJoCo EGL) | `libero_200.jsonl` | `db9869eb8401` | **200** | `40` | Official `.pruned_init` seeds `40..44` (`libero_10` 50 eps 100% OOD for S1 `step65`; 0 overlap vs `0..39` splits) | Overall 4-Suite SR + per-suite SR (`spatial / object / goal / 10`) |
-| 2 | **LIBERO-PRO** | Franka single-arm (MuJoCo EGL) | `liberopro_780.jsonl` | `39a28bebf8bc` | **780** | `40` | **100% OOD zero-leakage** across all 4 perturbation types (`0` overlap vs all LIBERO train splits) | Overall Pro SR + 4-Dim SR (`task / swap / lan / object`) + per-family SR |
-| 3 | **RoboLab-120** | Franka single-arm (Isaac Sim 5.0) | `robolab_240.jsonl` | `8007ad063f93` | **240** | `40` | **0 overlap** (eval seeds `1000, 1001` vs train `0..19`) | Overall SR, Official Progress Score (0–100), Simple / Moderate / Complex SR |
-| 4 | **RoboDojo** | ARX-X5 dual-arm (Isaac Sim 5.0) | `robodojo_270.jsonl` | `1865bb94071b` | **270** | `60` | **0 overlap** (eval held-out official `layout 20..24`, `seed=0` vs train `layout 0..19`) | Micro SR (54 settings), Official 5-Dim Macro SR & Score (0–100) |
-| 5 | **RoboUniverse** | Franka single-arm + AgileX dual-arm (Isaac Sim 5.0) | `robouniverse_200.jsonl` | `103c57e41d70` | **200** | `50` | **100% OOD zero-leakage** (stratified from official `heldout500.csv`; never in S1/S2 RL) | Overall SR, Franka Single-Arm SR (100), AgileX Dual-Arm SR (100) |
-| 6 | **RoboTwin 2.0** | Aloha-AgileX dual-arm (SAPIEN + CuRobo) | `robotwin_250.jsonl` | `6dd0897c989a` | **250** *(249 valid)* | `40` | **0 overlap** (official `100000+` feasible seeds vs train `0..1133`; 100% OOD for S1 `step65`) | Overall SR (`249` valid), tasks with >=1 success (`N/50`) |
-| 7 | **MetaWorld MT50** | Sawyer single-arm (MuJoCo EGL) | `metaworld_275.jsonl` | `45595909a851` | **275** | `40` | **0 overlap** (45 ID tasks via unseen `mt1_seed=1000` verified `0/50` `rand_vec` overlap + 5 unseen ML45-OOD tasks) | MT50 Macro SR (50 tasks), ML45-ID Unseen-Seed SR (225), ML45-OOD Unseen-Task SR (50) |
-| 8 | **ManiSkill** | Panda / SO-100 / WidowX / Dual-Panda (SAPIEN Vulkan) | `maniskill_220.jsonl` | `da286f1b62c4` | **220** | `40` | **0 overlap** (all 22 tasks × unseen seeds `1000..1009` vs train `0..49`) | Overall SR (22 tasks), Single-Arm SR (200), Dual-Arm SR (20) |
-| 9 | **RoboPaint OOD** | Painting brush arm (Unity AgentArk + DINOv2/SigLIP) | `robopaint_30.jsonl` | `ae4023326a4d` | **30** | `80` | **100% OOD zero-leakage** (`robopaint-test-ood-30-v1`, audited 0 overlap across hashes/URLs/masks) | Mean Visual Score (0–100), Pass Rate (`>=0.5`), Stage 1 / 2 / 3 breakdowns |
+| 1 | **LIBERO** | Franka single-arm (MuJoCo EGL) | `libero_200.jsonl` | `db9869eb8401` | **200** | `100` | Official `.pruned_init` seeds `40..44` (`libero_10` 50 eps 100% OOD for S1 `step65`; 0 overlap vs `0..39` splits) | Overall 4-Suite SR + per-suite SR (`spatial / object / goal / 10`) |
+| 2 | **LIBERO-PRO** | Franka single-arm (MuJoCo EGL) | `liberopro_780.jsonl` | `39a28bebf8bc` | **780** | `100` | **100% OOD zero-leakage** across all 4 perturbation types (`0` overlap vs all LIBERO train splits) | Overall Pro SR + 4-Dim SR (`task / swap / lan / object`) + per-family SR |
+| 3 | **RoboLab-120** | Franka single-arm (Isaac Sim 5.0) | `robolab_240.jsonl` | `8007ad063f93` | **240** | `100` | **0 overlap** (eval seeds `1000, 1001` vs train `0..19`) | Overall SR, Official Progress Score (0–100), Simple / Moderate / Complex SR |
+| 4 | **RoboDojo** | ARX-X5 dual-arm (Isaac Sim 5.1) | `robodojo_270.jsonl` | `1865bb94071b` | **270** | `100` | **0 overlap** (eval held-out official `layout 20..24`, `seed=0` vs train `layout 0..19`) | Micro SR (54 settings), Official 5-Dim Macro SR & Score (0–100) |
+| 5 | **RoboUniverse** | Franka single-arm + AgileX dual-arm (Isaac Sim 5.0) | `robouniverse_200.jsonl` | `103c57e41d70` | **200** | `100` | **100% OOD zero-leakage** (stratified from official `heldout500.csv`; never in S1/S2 RL) | Overall SR, Franka Single-Arm SR (100), AgileX Dual-Arm SR (100) |
+| 6 | **RoboTwin 2.0** | Aloha-AgileX dual-arm (SAPIEN + CuRobo) | `robotwin_250.jsonl` | `6dd0897c989a` | **250** *(249 valid)* | `100` | **0 overlap** (official `100000+` feasible seeds vs train `0..1133`; 100% OOD for S1 `step65`) | Overall SR (`249` valid), tasks with >=1 success (`N/50`) |
+| 7 | **MetaWorld MT50** | Sawyer single-arm (MuJoCo EGL) | `metaworld_275.jsonl` | `45595909a851` | **275** | `100` | **0 overlap** (45 ID tasks via unseen `mt1_seed=1000` verified `0/50` `rand_vec` overlap + 5 unseen ML45-OOD tasks) | MT50 Macro SR (50 tasks), ML45-ID Unseen-Seed SR (225), ML45-OOD Unseen-Task SR (50) |
+| 8 | **ManiSkill** | Panda / SO-100 / WidowX / Dual-Panda (SAPIEN Vulkan) | `maniskill_220.jsonl` | `da286f1b62c4` | **220** | `100` | **0 overlap** (all 22 tasks × unseen seeds `1000..1009` vs train `0..49`) | Overall SR (22 tasks), Single-Arm SR (200), Dual-Arm SR (20) |
+| 9 | **RoboPaint OOD** | Painting brush arm (Unity AgentArk + DINOv2/SigLIP) | `robopaint_30.jsonl` | `ae4023326a4d` | **30** | `100` | **100% OOD zero-leakage** (`robopaint-test-ood-30-v1`, audited 0 overlap across hashes/URLs/masks) | Mean Visual Score (0–100), Pass Rate (`>=0.5`), Stage 1 / 2 / 3 breakdowns |
 
 ---
 

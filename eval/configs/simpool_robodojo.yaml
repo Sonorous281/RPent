@@ -43,7 +43,7 @@ simulators:
     host: 127.0.0.1
     port: 28563
     gpus: [0, 1, 2]
-    workers: 27
+    workers: 18
     slots_per_worker: 1
     render_quality: fast
     startup_timeout_s: 1800

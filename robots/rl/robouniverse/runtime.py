@@ -32,7 +32,8 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -44,7 +45,9 @@ _CAMERA_ROLES = ("external", "wrist")
 _VERDICTS = ("success", "failure", "inconclusive")
 _STARTUP_TIMEOUT_S = 300.0
 _OPERATION_TIMEOUT_S = 120.0
-_GRADING_TIMEOUT_S = 600.0
+_GRADING_TIMEOUT_S = float(
+    os.environ.get("RPENT_ROBOUNIVERSE_GRADING_TIMEOUT_S", "1800.0")
+)
 _CLOSE_TIMEOUT_S = 10.0
 _MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 _PIPER_URDF_SHA256 = "fdc7d17b62be6e3315a93460cdb47baccd0aef1ae975b0e1a29437d79dce9d09"
@@ -2202,10 +2205,40 @@ def _public_observation(
     return {"rgb": rgb, "joint_position": joint_position, "step": step}
 
 
+@contextmanager
+def _grading_reply_timeout_override(timeout_s: float) -> Iterator[None]:
+    """Activate the upstream RoboUniverse grader reply-timeout hook during export_evidence.
+
+    Task archive ``env_backend.py`` files check
+    ``sys.modules.get('embody_data.harbor.grading_runtime').reply_timeout(...)``
+    so standalone callers keep native 240s/300s limits while official grading can
+    wait up to ``_GRADING_TIMEOUT_S`` for long 100-turn trajectories.
+    """
+    mod_name = "embody_data.harbor.grading_runtime"
+    prev = sys.modules.get(mod_name)
+    shim = ModuleType(mod_name)
+
+    def reply_timeout(default_timeout: float | None = None) -> float:
+        if default_timeout is None:
+            return float(timeout_s)
+        return max(float(default_timeout), float(timeout_s))
+
+    shim.reply_timeout = reply_timeout  # type: ignore[attr-defined]
+    sys.modules[mod_name] = shim
+    try:
+        yield
+    finally:
+        if prev is None:
+            sys.modules.pop(mod_name, None)
+        else:
+            sys.modules[mod_name] = prev
+
+
 def _official_verdict(backend: Any, spec: dict[str, Any], work_dir: Path) -> str:
     with tempfile.TemporaryDirectory(prefix="evidence-", dir=work_dir) as path:
         evidence = Path(path)
-        exported = backend.export_evidence(evidence)
+        with _grading_reply_timeout_override(_GRADING_TIMEOUT_S):
+            exported = backend.export_evidence(evidence)
         if not exported or not exported.get("files"):
             raise ValueError("RoboUniverse export_evidence returned no files")
         evaluate = _workspace_entrypoint(spec["evaluator_entrypoint"])
@@ -2226,7 +2259,8 @@ def _fast_probe_verdict(
             prefix="rpent-fast-probe-", dir=work_dir
         ) as path:
             probe_dir = Path(path)
-            exported = backend.export_evidence(probe_dir)
+            with _grading_reply_timeout_override(_GRADING_TIMEOUT_S):
+                exported = backend.export_evidence(probe_dir)
             if not exported:
                 return None
             evaluate = _workspace_entrypoint(spec["evaluator_entrypoint"])

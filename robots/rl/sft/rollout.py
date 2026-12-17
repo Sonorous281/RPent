@@ -169,10 +169,10 @@ async def run_episode(
     max_turns: int | None = None,
     recover_incomplete_decisions: bool = False,
     max_tokens: int = 8192,
-    context_window: int = 65536,
-    max_episode_steps: int = 10000,
-    temperature: float = 1.0,
-    top_p: float = 0.95,
+    context_window: int = 131072,
+    max_episode_steps: int = 25000,
+    temperature: float = 0.6,
+    top_p: float = 0.90,
     top_k: int = 20,
     seed: int | None = None,
     thinking: bool = True,
@@ -796,7 +796,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-turns",
         type=int,
         default=None,
-        help="Override per-environment turn budget (default: 80 robopaint, 60 robodojo/real_dual_arx, 50 robouniverse/real_dual_franka, 40 others)",
+        help="Override per-environment turn budget (default: 100 across all environments)",
     )
     parser.add_argument(
         "--recover-incomplete-decisions",
@@ -807,17 +807,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--context-window",
         type=int,
-        default=65536,
-        help="Hard context limit matching RLinf runner.seq_length (default: 65536)",
+        default=131072,
+        help="Hard context limit matching SGLang --context-length (default: 131072)",
     )
     parser.add_argument(
         "--max-episode-steps",
         type=int,
-        default=10000,
-        help="Simulator step limit passed to /sessions/open (default: 10000)",
+        default=25000,
+        help="Simulator step limit passed to /sessions/open (default: 25000)",
     )
-    parser.add_argument("--temperature", type=float, default=1.0)
-    parser.add_argument("--top-p", type=float, default=0.95)
+    parser.add_argument("--temperature", type=float, default=0.6)
+    parser.add_argument("--top-p", type=float, default=0.90)
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument(
         "--seed",
@@ -872,11 +872,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--compaction-max-tokens",
         type=int,
         default=None,
-        help="Token trigger for history compaction (default: 48000 for dynamic, aligned with RLinf)",
+        help="Token trigger for history compaction (default: 115000 for dynamic under 128K context)",
     )
-    parser.add_argument("--keep-messages", type=int, default=6)
-    parser.add_argument("--keep-recent-images", type=int, default=2)
-    parser.add_argument("--keep-recent-thinking", type=int, default=2)
+    parser.add_argument("--keep-messages", type=int, default=10)
+    parser.add_argument("--keep-recent-images", type=int, default=4)
+    parser.add_argument("--keep-recent-thinking", type=int, default=4)
     parser.add_argument(
         "--preserve-opening-images",
         action=argparse.BooleanOptionalAction,
@@ -932,7 +932,7 @@ def main() -> None:
     if args.context_management == "dynamic":
         compaction_max_messages = None
         if compaction_max_tokens is None:
-            compaction_max_tokens = 48000
+            compaction_max_tokens = 115000
     compaction = CompactionConfig(
         strategy=args.context_management,
         max_messages=compaction_max_messages,

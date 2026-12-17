@@ -177,7 +177,7 @@ MUJOCO_GL=egl PYOPENGL_PLATFORM=egl \
   --sam3-endpoint http://127.0.0.1:28510
 ```
 
-Open a session with an MT50 task name (e.g. `pick-place-v3`) and a native task index `0..49` in `seed`. The fixed-wrist Sawyer enforces a strict 4-DoF `move_to` schema (`xyz`-only, rejecting `orientation_rpy`) plus `set_gripper`, reports calibrated live `pose.orientation_rpy`, provides `corner2` and `gripperPOV` views, and honors the configured `max_episode_steps` (default `10000`).
+Open a session with an MT50 task name (e.g. `pick-place-v3`) and a native task index `0..49` in `seed`. The fixed-wrist Sawyer enforces a strict 4-DoF `move_to` schema (`xyz`-only, rejecting `orientation_rpy`) plus `set_gripper`, reports calibrated live `pose.orientation_rpy`, provides `corner2` and `gripperPOV` views, and honors the configured `max_episode_steps` (eval default `25000`).
 
 #### ManiSkill
 
@@ -220,12 +220,12 @@ RPENT_RUN_ROBOLAB_INTEGRATION=1 RPENT_ROBOLAB_GPU=4 \
 
 ## Standalone Evaluation & SFT Data Collection
 
-Run standalone episodes or large-scale resumable SFT trajectory collection against any OpenAI-compatible serving endpoint (local SGLang continuous-batching replicas or remote APIs) with the exact same `rua-r1` / Harness v2 conversation, dynamic compaction (`48k/65k`, `keep_messages=6`, `keep_recent_images=2`, `keep_recent_thinking=2`), and binary transport.
+Run standalone episodes or large-scale resumable SFT trajectory collection against any OpenAI-compatible serving endpoint (local SGLang continuous-batching replicas or remote APIs) with the exact same `rua-r1` / Harness v2 conversation, dynamic compaction (`115k/128k`, `keep_messages=10`, `keep_recent_images=4`, `keep_recent_thinking=4`), and binary transport.
 
-- For the **official 5-environment Tier-1 simulation benchmark suite** (`1,940` episodes across `LIBERO-PRO`, `RoboTwin 2.0`, `RoboLab-120`, `RoboDojo`, and `RoboUniverse`, including exact task/seed definitions and external checkpoint reproduction commands), see **[`eval/README.md`](../../eval/README.md)**.
+- For the **official 9-environment simulation benchmark suite** (`2,465` scheduled / `2,464` valid episodes across `LIBERO`, `LIBERO-PRO`, `RoboLab-120`, `RoboDojo`, `RoboUniverse`, `RoboTwin 2.0`, `MetaWorld MT50`, `ManiSkill`, and `RoboPaint OOD`, including exact task/seed definitions and checkpoint reproduction commands), see **[`eval/README.md`](../../eval/README.md)**.
 - For multi-node SFT collection and `ms-swift` export, see **[`SFT_DATA_COLLECTION.md`](./SFT_DATA_COLLECTION.md)**.
 
-Quick standalone evaluation example (`rua-r1` unified defaults: `T=1.0`, `top_p=0.95`, `top_k=20`, `max_tokens=8192`, `max_parallel_read_calls=1`, `keep=6/2/2`):
+Quick standalone evaluation example (`rua-r1` unified 128K TTS defaults: `T=0.6`, `top_p=0.90`, `top_k=20`, `max_tokens=8192`, `context_window=131072`, `compaction_max_tokens=115000`, `keep=10/4/4`, `max_turns=100`, `max_episode_steps=25000`, `max_parallel_read_calls=1`):
 
 ```bash
 python -m robots.rl.rollout \
@@ -233,23 +233,24 @@ python -m robots.rl.rollout \
   --model-name Qwen3.8-27B \
   --provider sglang \
   --sim-url http://127.0.0.1:28561 \
-  --tasks-jsonl eval/benchmarks/tier1/liberopro_980.jsonl \
+  --tasks-jsonl eval/benchmarks/tier1/liberopro_780.jsonl \
   --output-dir /path/to/eval_out \
-  --concurrency 48 \
-  --max-turns 40 \
-  --temperature 1.0 \
-  --top-p 0.95 \
+  --concurrency 16 \
+  --max-turns 100 \
+  --max-episode-steps 25000 \
+  --temperature 0.6 \
+  --top-p 0.90 \
   --top-k 20 \
   --max-tokens 8192 \
-  --context-window 65536 \
+  --context-window 131072 \
   --max-actions-per-call 4 \
   --max-parallel-read-calls 1 \
   --max-output-retries 1 \
   --context-management dynamic \
-  --compaction-max-tokens 48000 \
-  --keep-messages 6 \
-  --keep-recent-images 2 \
-  --keep-recent-thinking 2 \
+  --compaction-max-tokens 115000 \
+  --keep-messages 10 \
+  --keep-recent-images 4 \
+  --keep-recent-thinking 4 \
   --preserve-opening-images \
   --compaction-tokenizer /path/to/Qwen3.8-27B \
   --thinking \
@@ -451,7 +452,7 @@ pytest tests/unit_tests/robots/rl/test_rl_core.py \
 
 ## ARX5 Real-World Evaluation
 
-For zero-shot deployment of `rua-r1` checkpoints (and `Base`) onto physical single-arm (`real_arx`) or dual-arm (`real_dual_arx`) ARX5 X5 2023 stations under the identical unified `rua-r1` protocol (`T=1.0`, `top_p=0.95`, `top_k=20`, `max_tokens=8192`, `keep=6/2/2`, `max_parallel_read_calls=1`):
+For zero-shot deployment of `rua-r1` checkpoints (and `Base`) onto physical single-arm (`real_arx`) or dual-arm (`real_dual_arx`) ARX5 X5 2023 stations under the identical unified `rua-r1` 128K TTS protocol (`T=0.6`, `top_p=0.90`, `top_k=20`, `max_tokens=8192`, `context_window=131072`, `compaction_max_tokens=115000`, `keep=10/4/4`, `max_turns=100`, `max_parallel_read_calls=1`):
 
 - Deployment, calibration, and troubleshooting guide: **[`REAL_ARX_GUIDE.md`](./REAL_ARX_GUIDE.md)**
 - Station setup & run instructions: **[`tools/rl/real_arx/README.md`](../../tools/rl/real_arx/README.md)** ([中文指南](../../tools/rl/real_arx/README.zh-CN.md))

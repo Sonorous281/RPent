@@ -1,6 +1,6 @@
 # Real Franka Panda / FR3 + Robotiq 2F-85 Zero-Shot RL Deployment Guide
 
-This guide covers deploying a multi-environment RL-trained RPent VLM policy (specifically `Qwen3.8-27B` V2 RL checkpoints across Stage 1 / Stage 2 / Stage 3 as well as `Qwen3.8-27B-Base` under the **`rpent-harness-v2`** 3-tier concurrent read workflow and unified `6 / 2 / 2` compaction protocol) **zero-shot** onto physical single-arm (`real_franka`) or dual-arm (`real_dual_franka`) Franka Research 3 / Panda robots equipped with Robotiq 2F-85 (or Franka Hand) parallel-jaw grippers and Intel RealSense D435i RGB-D cameras.
+This guide covers deploying a multi-environment RL-trained RPent VLM policy (specifically `Qwen3.8-27B` `rua-r1` RL checkpoints across Stage 1 / Stage 2 / Stage 3 as well as `Qwen3.8-27B-Base` under the unified **128K TTS evaluation protocol**: `T=0.6`, `top_p=0.90`, `top_k=20`, `128K/115K`, `keep=10/4/4`, `max_turns=100`, `max_parallel_read_calls=1`) **zero-shot** onto physical single-arm (`real_franka`) or dual-arm (`real_dual_franka`) Franka Research 3 / Panda robots equipped with Robotiq 2F-85 (or Franka Hand) parallel-jaw grippers and Intel RealSense D435i RGB-D cameras.
 
 > **Ready-to-use scripts**: Sanitized, parameterized wrappers for SGLang TP=4 serving, non-invasive Ray/SAM3 startup, RPC server lifecycle, safe gripper-first reset, health checks, and evaluation CLI live in [`tools/rl/real_franka/`](../../tools/rl/real_franka/README.md).
 
@@ -17,8 +17,8 @@ This guide covers deploying a multi-environment RL-trained RPent VLM policy (spe
 | **`F_T_EE` & Pad TCP** | Unwraps Franka Desk `F_T_EE` (`[0, 0, 0.1034 m, Rz(-45°)]`) to `panda_link8`, then applies dynamic inner-pad midpoint (`0.145..0.165 m`) | Same per arm; wrist eye-on-hand YAMLs auto-bind to `O_T_EE` or `link8` | Exact match with RoboLab DROID + ManiSkill |
 | **Soft-Impedance & `q7` Safety** | Single-pass 6-DoF Slerp `move_pose` (`<= 1.5 cm / 0.055 rad` per step, `>= 80 ms` pacing), `rot_tol=0.15 rad`, commanded pitch-hold, and FR3 `q7` (`±2.8973 rad`) 180° parallel-jaw symmetry folding | Same per arm; idle arm untouched | Eliminates soft-impedance stall & `joint_velocity_violation` |
 | **Cameras (all RGB-D)** | `third_person` (eye-on-base) + `wrist` (eye-on-hand) | `overview` (eye-on-base) + `left_wrist` + `right_wrist` (eye-on-hand) | Uncropped `640×480` → `512×384` (`192` tok/img) |
-| **Tools & 3-Tier Workflow** | `view_env` (exclusive), `segment` (SAM3) + `back_project` (`real_robot_filter()` MAD `3.5σ` + 1px erosion; up to `8` read calls/turn via `execute_readonly_batch`), `execute_actions` (`max_actions=4`, exclusive) | Same with `arm: "left" \| "right"` — **no `finish` tool** | Exact `rpent-harness-v2` 4-tool RL schema (`max_parallel_read_calls=1`, `max_turns=40` single / `50` dual) |
-| **SGLang Parsing & Budgets** | Supports OpenAI `tool_calls` (`--tool-call-parser qwen3_coder`) **and** raw `<think>` + `<tool_call><function=...>` fallback; unified sampling (`T=1.0, top_p=0.95, top_k=20, seed=null`), dynamic compaction (`48k/65k`, `keep=6/2/2`), CLI `--max-response-tokens 8192`, `600s` HTTP timeout | Same | 100% `rollout.py` & `Qwen35ToolCallParser` parity |
+| **Tools & Workflow** | `view_env` (exclusive), `segment` (SAM3) + `back_project` (`real_robot_filter()` MAD `3.5σ` + 1px erosion; single-tool default `max_parallel_read_calls=1`), `execute_actions` (`max_actions=4`, exclusive) | Same with `arm: "left" \| "right"` — **no `finish` tool** | Exact `rua-r1` 4-tool RL schema (`max_parallel_read_calls=1`, `max_turns=100` single & dual) |
+| **SGLang Parsing & Budgets** | Supports OpenAI `tool_calls` (`--tool-call-parser qwen3_coder`) **and** raw `<think>` + `<tool_call><function=...>` fallback; unified 128K TTS sampling (`T=0.6, top_p=0.90, top_k=20, seed=null`), dynamic compaction (`115k/128k`, `keep=10/4/4`), CLI `--max-response-tokens 8192`, `600s` HTTP timeout | Same | 100% `rollout.py` & `Qwen35ToolCallParser` parity |
 
 > **Important branch isolation note**: Checkpoints trained under the earlier single-tool `harness-v2-rl` workflow (e.g. legacy 120-step) should be evaluated from the `harness-v2-rl` branch (or with `--max-parallel-read-calls 1`), whereas checkpoints trained under `rpent-harness-v2` (e.g. `Qwen3.8-27B-V2-Stage1-Step80`+) should be evaluated with the default `--max-parallel-read-calls 1` on this branch.
 
@@ -28,7 +28,7 @@ This guide covers deploying a multi-environment RL-trained RPent VLM policy (spe
 
 ### 2.1 Serve a V2 Checkpoint (or Base) via SGLang TP=4 (GPU Server)
 
-On an 80 GB A100/A800/H100 server, serve a V2 RL checkpoint (and optionally `Qwen3.8-27B-Base`) at **TP=4** with **`--context-length 98304`** (96k ensures a full 48k compacted history + 8192-token per-turn response with headroom never hits context-length rejection):
+On an 80 GB A100/A800/H100 server, serve a `rua-r1` RL checkpoint (and optionally `Qwen3.8-27B-Base`) at **TP=4** with **`--context-length 131072`** (128K default in `launch_sglang_tp4.sh`, matching `compaction_max_tokens=115000` + `8192`-token per-turn response with headroom):
 
 ```bash
 # GPUs 4-7 -> Port 30122: Qwen3.8-27B-V2-Stage1-Step80 (actor/hf_checkpoint)
@@ -96,7 +96,7 @@ bash tools/rl/real_franka/run_eval.sh \
 ## 4. Running Real-Robot Checkpoint Trials (Single-Arm & Dual-Arm)
 
 ```bash
-# 1) V2 Stage 1 Step 80 checkpoint (single right arm, 3-tier parallel=8, 8192 tok/turn, max_turns=40)
+# 1) RL checkpoint (single right arm, 128K TTS defaults: T=0.6, top_p=0.90, top_k=20, keep=10/4/4, 8192 tok/turn, max_turns=100)
 bash tools/rl/real_franka/run_eval.sh \
   --model v2-s80 --arm right --reset \
   --config /path/to/rl_single_right.yaml \

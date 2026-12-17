@@ -23,7 +23,7 @@ Key RPent workflow parity invariants:
   ``response_truncated`` (``success=False``) and interrupts Codex.
 - Preserves Codex's native context window & auto-compaction defaults (272k / ~258k for Astra)
   unless explicitly overridden via ``--auto-compact-token-limit``, enforces environment
-  ``max_turns`` (``40`` LIBERO-PRO/RoboTwin/RoboLab, ``50`` RoboUniverse, ``60`` RoboDojo),
+  ``max_turns`` (``100`` across all 9 simulation environments),
   and persists ``schema_version: 3`` ``trajectory.json`` files directly compatible with
   ``eval/scripts/summarize_eval.py``.
 """

@@ -388,7 +388,7 @@ def test_orientation_rpy_cheatsheet_scipy_math_and_env_gating():
 
 
 # ---------------------------------------------------------------------------
-# Feature 4: max_actions_per_call == 4 & default_max_turns (60 RoboDojo / 40)
+# Feature 4: max_actions_per_call == 4 & unified default_max_turns == 100
 # ---------------------------------------------------------------------------
 
 
@@ -398,17 +398,22 @@ def test_feature4_action_limit_and_default_max_turns():
     from robots.rl.protocol.sim_client import SimPoolClient
     from robots.rl.toolkit import RLToolkit, episode_tools, openai_tool_schemas
 
-    assert DEFAULT_MAX_TURNS["robopaint"] == 80
-    assert DEFAULT_MAX_TURNS["robodojo"] == 60
-    assert DEFAULT_MAX_TURNS["robouniverse"] == 50
-    assert DEFAULT_MAX_TURNS["real_dual_franka"] == 50
-    assert DEFAULT_MAX_TURNS["libero"] == 40
-    assert default_max_turns("robopaint") == 80
-    assert default_max_turns("robodojo") == 60
-    assert default_max_turns("robouniverse") == 50
-    assert default_max_turns("real_dual_franka") == 50
-    for env_name in ("libero", "robotwin", "robolab", "metaworld", "maniskill", "real_franka"):
-        assert default_max_turns(env_name) == 40
+    for env_name in (
+        "robopaint",
+        "robodojo",
+        "robouniverse",
+        "real_dual_franka",
+        "real_dual_arx",
+        "libero",
+        "robotwin",
+        "robolab",
+        "metaworld",
+        "maniskill",
+        "real_franka",
+        "real_arx",
+    ):
+        assert DEFAULT_MAX_TURNS[env_name] == 100
+        assert default_max_turns(env_name) == 100
 
     assert inspect.signature(RLToolkit.__init__).parameters["max_actions_per_call"].default == 4
     assert inspect.signature(episode_tools).parameters["max_actions"].default == 4

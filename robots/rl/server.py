@@ -139,6 +139,7 @@ def main() -> None:
     p_serve.add_argument("--open-vram-wait-timeout-s", type=float, default=15.0)
     p_serve.add_argument("--open-oom-retries", type=int, default=3)
     p_serve.add_argument("--open-oom-backoff-s", type=float, default=3.0)
+    p_serve.add_argument("--execute-rpc-timeout-s", type=float, default=None)
     p_serve.add_argument("--render-quality", choices=("high", "fast"), default=None)
     p_serve.add_argument("--slots-per-worker", type=int, default=1)
     p_serve.add_argument("--log-dir", type=Path, default=None)
@@ -223,6 +224,7 @@ def main() -> None:
         open_vram_wait_timeout_s=args.open_vram_wait_timeout_s,
         open_oom_retries=args.open_oom_retries,
         open_oom_backoff_s=args.open_oom_backoff_s,
+        execute_rpc_timeout_s=args.execute_rpc_timeout_s,
         render_quality=args.render_quality,
         slots_per_worker=args.slots_per_worker,
         log_dir=args.log_dir,

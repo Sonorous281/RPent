@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from typing import Any
 
@@ -41,6 +42,7 @@ from pydantic_graph import End
 
 from rpent.planner.base import PlannerResult
 from rpent.r1.compaction import context_overflow, next_prompt_tokens
+from rpent.r1.conversation import EpisodeConversation
 from rpent.r1.episode import Episode, Turn
 from rpent.r1.messages import function_call
 
@@ -62,11 +64,14 @@ async def run_r1_session(
     thinking_enabled: bool = True,
     model_name: str = "qwen",
     budget_exhausted: Callable[[], bool] | None = None,
+    count_prompt_tokens: Callable[[EpisodeConversation], int] | None = None,
 ) -> PlannerResult:
     """Let Pydantic AI call a session-scoped chat API for one open episode.
 
     The caller owns the model client, its request timeout and the simulator
     session. Automatic transport retries could repeat a sampled turn.
+    Supply the model's prompt counter to include the latest observations and
+    reserve the full output budget. Otherwise use the API's previous usage.
     """
     if max_turns < 1 or max_tokens < 1:
         raise ValueError("max_turns and max_tokens must be positive")
@@ -77,7 +82,9 @@ async def run_r1_session(
             stats={"turns_used": 0, "tool_calls": 0},
         )
     history = episode.conversation
-    tools = _EpisodeTools(episode, max_turns, budget_exhausted)
+    tools = _EpisodeTools(
+        episode, max_turns, max_tokens, budget_exhausted, count_prompt_tokens
+    )
     provider = OpenAIProvider(openai_client=model_client.with_options(max_retries=0))
     agent = Agent(
         OpenAIChatModel(model_name, provider=provider),
@@ -126,7 +133,9 @@ class _EpisodeTools(AbstractCapability):
         self,
         episode: Episode,
         max_turns: int,
+        max_tokens: int,
         budget_exhausted: Callable[[], bool] | None,
+        count_prompt_tokens: Callable[[EpisodeConversation], int] | None,
     ) -> None:
         self.episode = episode
         self.history = episode.conversation
@@ -137,7 +146,8 @@ class _EpisodeTools(AbstractCapability):
         self.parallel_reads: list[int] = []
         self.tool_calls = 0
         self._retry = False
-        self._next_tokens: int | None = None
+        self.max_tokens = max_tokens
+        self.count_prompt_tokens = count_prompt_tokens
         self._turn = Turn()
         self._receipts: dict[str, str] = {}
         self.toolset = FunctionToolset(id="rpent_r1")
@@ -174,7 +184,8 @@ class _EpisodeTools(AbstractCapability):
         settings = dict(request_context.model_settings or {})
         settings["extra_body"] = {
             **(settings.get("extra_body") or {}),
-            **self.history.chat_payload(current_tokens=self._next_tokens),
+            "messages": self.history.wire_messages(inline_base64=True),
+            "tools": self.history.tools,
             "preserve_finish_reason": True,
         }
         request_context.model_settings = settings
@@ -226,21 +237,47 @@ class _EpisodeTools(AbstractCapability):
             return self._stop("request_limit")
         if self.budget_exhausted is not None and self.budget_exhausted():
             return self._stop("episode_timeout")
-        usage = response.usage
-        self._next_tokens = next_prompt_tokens(
-            self.history.messages,
-            self.history.tools,
-            usage.total_tokens if usage.input_tokens else 0,
-        )
+        if self.count_prompt_tokens is None:
+            usage = response.usage
+            tokens = next_prompt_tokens(
+                self.history.messages,
+                self.history.tools,
+                usage.total_tokens if usage.input_tokens else 0,
+            )
+            self.history.maybe_compact(tokens)
         return None
+
+    async def _fits_context(self, count: Callable[[EpisodeConversation], int]) -> bool:
+        """Measure the actual prompt again only when compaction changes it."""
+        history = self.history
+        tokens = await asyncio.to_thread(count, history)
+        changed = history.maybe_compact(tokens)
+        window = history.compaction and history.compaction.context_window
+        if window is None:
+            return True
+        if changed:
+            tokens = await asyncio.to_thread(count, history)
+        if tokens + self.max_tokens <= window:
+            return True
+        if not history.maybe_compact(max(tokens, window), force=True):
+            return False
+        self._retry = True
+        tokens = await asyncio.to_thread(count, history)
+        return tokens + self.max_tokens <= window
 
     async def after_node_run(
         self, ctx: RunContext, *, node: AgentNode, result: NodeResult
     ) -> NodeResult:
         if isinstance(node, ModelRequestNode) and isinstance(result, CallToolsNode):
-            return self._before_tools(result.model_response) or result
-        if isinstance(node, CallToolsNode) and isinstance(result, ModelRequestNode):
-            return self._after_tools(node.model_response) or result
+            result = self._before_tools(result.model_response) or result
+        elif isinstance(node, CallToolsNode) and isinstance(result, ModelRequestNode):
+            result = self._after_tools(node.model_response) or result
+        if (
+            isinstance(result, ModelRequestNode)
+            and self.count_prompt_tokens is not None
+        ):
+            if not await self._fits_context(self.count_prompt_tokens):
+                return self._stop("context_length_exceeded")
         return result
 
     async def on_node_run_error(
@@ -257,5 +294,4 @@ class _EpisodeTools(AbstractCapability):
         if self._retry or not self.history.maybe_compact(force=True):
             return self._stop("context_length_exceeded")
         self._retry = True
-        self._next_tokens = None
         return ModelRequestNode(request=node.request)

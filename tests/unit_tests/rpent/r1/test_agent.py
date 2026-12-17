@@ -18,6 +18,7 @@
 import asyncio
 import io
 import json
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -118,7 +119,15 @@ def _episode(**options):
     )
 
 
-def _run(turns, *, limit=12, outcome=None, failure=None, episode=None):
+def _run(
+    turns,
+    *,
+    limit=12,
+    outcome=None,
+    failure=None,
+    episode=None,
+    count_prompt_tokens=None,
+):
     episode = episode or _episode()
     history = episode.conversation
     requests, batches = [], []
@@ -196,6 +205,7 @@ def _run(turns, *, limit=12, outcome=None, failure=None, episode=None):
                     model_client=api,
                     max_turns=limit,
                     max_tokens=8192,
+                    count_prompt_tokens=count_prompt_tokens,
                     budget_exhausted=lambda: failure == "budget",
                 )
             finally:
@@ -203,6 +213,52 @@ def _run(turns, *, limit=12, outcome=None, failure=None, episode=None):
 
     result = asyncio.run(run())
     return requests, batches, result
+
+
+@pytest.mark.parametrize("length, kept", [(48_000, 6), (48_009, 2)])
+def test_measured_prompt_takes_priority_over_usage(length, kept):
+    episode = _episode()
+    history = episode.conversation
+
+    def measure(conv):
+        assert conv is history
+        return length if len(conv.images()) == 7 else 200
+
+    # Deliberately disagree with the counter in both directions.
+    usage = 49_000 if length == 48_000 else 200
+    turns = [("tool_calls", [_call("view_env", i)], usage) for i in range(6)]
+    requests, batches, _ = _run(
+        [*turns, ("stop", [], 200)], episode=episode, count_prompt_tokens=measure
+    )
+    assert len(batches) == 6
+    assert (
+        sum(bool(m.get("reasoning_content")) for m in requests[-1]["messages"]) == kept
+    )
+
+
+def test_measured_prompt_reserves_output_before_sampling():
+    requests, batches, result = _run(
+        [], count_prompt_tokens=lambda _: 65_536 - 8192 + 1
+    )
+    assert result.stop_reason == "context_length_exceeded"
+    assert not requests and not batches
+
+
+def test_output_budget_forces_one_cut_even_below_the_prompt_trigger():
+    episode = _episode()
+    # Leave less space than requested for the reply, then fit exactly after the cut.
+    episode.conversation.compaction = replace(R1_CONTEXT, max_tokens=60_000)
+    turns = [("tool_calls", [_call("view_env", i)], 200) for i in range(4)]
+
+    def measure(history):
+        return 65_536 - 8192 + int(len(history.images()) > 4)
+
+    requests, batches, result = _run(
+        [*turns, ("stop", [], 200)], episode=episode, count_prompt_tokens=measure
+    )
+    assert len(requests) == 5 and len(batches) == 4
+    assert result.stats["turns_used"] == 5
+    assert len(episode.conversation.images()) == 3
 
 
 def test_r1_wire_matches_retained_history_across_compaction():

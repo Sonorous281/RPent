@@ -211,6 +211,13 @@ Both paths follow these rules.
 
 .. dropdown:: How does RPent count tokens and decide what to keep?
 
+   By default, ``run_r1_session`` estimates the next input from the previous
+   request's usage and new observations. To use the model's tokenizer, pass
+   a synchronous function as ``count_prompt_tokens``. It takes the current
+   ``EpisodeConversation`` and returns the full input length, including tool
+   definitions and images. If the compacted prompt leaves less than
+   ``max_tokens`` for the reply, the session ends before sampling.
+
    ``chat_payload()`` estimates the input size using Qwen3.5 image patches. If the
    trainer has measured the next prompt, pass the token count including tool
    definitions and new observations to ``chat_payload(current_tokens=n)``.

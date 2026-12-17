@@ -347,7 +347,7 @@ def test_gripper_contact_and_rotated_controller_bounds(monkeypatch):
             arm.move_to([0.7, 0, 0.3])
 
 
-def test_render_quality_is_part_of_the_cached_scene(monkeypatch):
+def test_cached_worker_is_bound_to_task_and_render_quality(monkeypatch):
     monkeypatch.setattr(env_server, "_task_count", lambda suite: 10)
     make = Mock(side_effect=lambda *a, **kw: _environment())
     monkeypatch.setattr(env_server, "make_env", make)
@@ -355,13 +355,15 @@ def test_render_quality_is_part_of_the_cached_scene(monkeypatch):
     monkeypatch.setenv("RPENT_RENDER_QUALITY", " HIGH ")
     cache = SceneCache()
     try:
-        for options in ({}, {"render_quality": "fast"}):
-            with open_episode({"task": 2}, cache=cache, **options):
+        # Native reconfiguration drops ControlObservation when switching tasks.
+        for task in (2, 2, 3, 2):
+            with open_episode({"task": task}, cache=cache):
                 pass
-        assert [c.kwargs["fast_render_size"] for c in make.call_args_list] == [
-            None,
-            512,
-        ]
+        with open_episode({"task": 2}, cache=cache, render_quality="fast"):
+            pass
+        assert [
+            (c.args[0], c.kwargs["fast_render_size"]) for c in make.call_args_list
+        ] == [(2, None), (3, None), (2, None), (2, 512)]
     finally:
         cache.close()
 

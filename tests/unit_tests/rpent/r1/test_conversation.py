@@ -471,3 +471,35 @@ def test_empty_argument_hint_comes_from_the_tool_schema():
     )
     assert error == "tool_arguments" and retry
     assert "Call submit alone with empty arguments ({})." in feedback
+
+
+def test_r1_strategy_only_recounts_a_changed_prompt():
+    from rpent.planner.context import BaseContextStrategy, ThinkingPart
+    from rpent.r1.conversation import R1ContextStrategy
+
+    conv = conversation(compaction=R1_CONTEXT)
+    counts = []
+
+    def count(request):
+        counts.append(request)
+        return 48001 if len(counts) == 2 else 120
+
+    strategy = R1ContextStrategy(count)
+    assert isinstance(strategy, BaseContextStrategy)
+    assert strategy.policy_mode == "tools"
+    assert strategy.build_request(conv).input_tokens == 120
+    assert len(counts) == 1
+    for i in range(3):
+        conv.append_assistant(
+            reasoning_content=str(i),
+            tool_calls=[
+                {"id": "x", "function": {"name": "view_env", "arguments": "{}"}}
+            ],
+        )
+        conv.append_tool_result(tool_call_id="x", tool_name="view_env", text="{}")
+    selected = strategy.build_request(conv)
+    assert len(counts) == 3 and selected.input_tokens == 120
+    assert (
+        sum(isinstance(p, ThinkingPart) for m in selected.items for p in m.parts) == 2
+    )
+    assert selected.wire_messages() == conv.wire_messages()

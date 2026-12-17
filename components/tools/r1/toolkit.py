@@ -208,7 +208,9 @@ class R1Toolkit(Toolkit):
             "max_actions_per_call": self.max_actions_per_call,
             "include_jaw_mm": self.include_jaw_mm,
             "reasoning": self.reasoning,
-            "measurements": measurement_tools(self._tools),
+            "measurements": measurement_tools(
+                {tool.name for tool in self.list_tools()}
+            ),
         }
         return self._primitives.system_prompt(
             self._instructions, variables
@@ -330,7 +332,9 @@ class R1Toolkit(Toolkit):
         try:
             checked = []
             for name, args in calls:
-                tool = self._tools[name]
+                tool = self.get_tool(name)
+                if tool is None:
+                    raise ValueError(f"Unknown measurement tool: {name}")
                 checked.append(
                     (
                         tool,
@@ -338,7 +342,7 @@ class R1Toolkit(Toolkit):
                         tool.args_schema.model_validate(args, strict=True),
                     )
                 )
-        except (ValueError, KeyError):
+        except ValueError:
             return [
                 ToolResult(
                     data={"error": "Invalid measurement batch. No tool executed."}
@@ -464,8 +468,9 @@ class R1Toolkit(Toolkit):
             return
         self._episode_closed = True
         super().close()
-        if self._state is not None and self._primitives.frames:
-            self._state.save("episode.mp4", self._primitives.frames, step=None, fps=20)
+        state = self.optional_state
+        if state is not None and self._primitives.frames:
+            state.save("episode.mp4", self._primitives.frames, step=None, fps=20)
 
 
 @contextmanager

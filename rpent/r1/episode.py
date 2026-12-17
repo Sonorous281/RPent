@@ -84,11 +84,14 @@ class Episode:
         endpoint: str,
         opening: dict[str, Any],
         images: Sequence[bytes],
+        *,
+        stable_tool_call_ids: bool = False,
         **conversation_options: Any,
     ):
         self.client = client
         self.endpoint = endpoint
         self.session_id = opening["session_id"]
+        self.stable_tool_call_ids = stable_tool_call_ids
         self.conversation = EpisodeConversation.from_session(
             opening, images, **conversation_options
         )
@@ -123,8 +126,16 @@ class Episode:
         if self.reason in ("content_filter", "error"):
             return Turn()
         conv = self.conversation
+        # SGLang assigns random IDs. For paired evaluations, stabilize only the
+        # visible history. Validation and SDK dispatch still use the original IDs.
+        visible = tool_calls
+        if self.stable_tool_call_ids:
+            visible = [
+                {**call, "id": f"call_{self.turns - 1}_{index}"}
+                for index, call in enumerate(tool_calls)
+            ]
         conv.append_assistant(
-            content=content, reasoning_content=reasoning_content, tool_calls=tool_calls
+            content=content, reasoning_content=reasoning_content, tool_calls=visible
         )
         if self.reason:
             return Turn()
@@ -166,15 +177,16 @@ class Episode:
             cid: meta["text"]
             for cid, (meta, _) in zip(turn.batch, results, strict=True)
         }
-        for cid, (receipt, images), reason in zip(
-            turn.batch, results, reasons, strict=True
+        visible_ids = self.conversation.messages[-1].tool_call_ids
+        for cid, visible_id, (receipt, images), reason in zip(
+            turn.batch, visible_ids, results, reasons, strict=True
         ):
             self.progress = receipt.get("progress_score", self.progress)
             # The trainer records the final observation. The agent returns it separately.
             if reason is None or include_terminal:
                 self.conversation.append_tool_result(
                     tool_name=turn.batch[cid][0],
-                    tool_call_id=cid,
+                    tool_call_id=visible_id,
                     text=texts[cid],
                     images=images,
                 )

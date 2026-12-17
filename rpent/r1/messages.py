@@ -22,13 +22,23 @@ import hashlib
 import io
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any
 
 from PIL import Image
 
+from rpent.planner.context import (
+    ImagePart,
+    Item,
+    Part,
+    RetryPart,
+    TextPart,
+    ThinkingPart,
+    ToolCallPart,
+    ToolResultPart,
+)
 from rpent.planner.utils.sdk import json_object
 
 IMAGE_OMITTED = "[image omitted]"
@@ -89,58 +99,93 @@ def count_image_tokens(png_bytes: bytes) -> int:
 
 
 @dataclass(frozen=True)
-class LogicalMessage:
-    """One opening, assistant turn, tool result or retry.
+class LogicalMessage(Item):
+    """A context item with the R1 image framing and one-turn rendering cache."""
 
-    ``wire`` stores lightweight template-ready dicts without embedded Base64
-    image strings. Raw PNG payloads are kept directly in ``images``.
-    """
+    kind: str
+    system: str | None = None
 
-    kind: str  # "opening", "assistant", "tool", "retry"
-    wire: tuple[dict[str, Any], ...]
-    tool_call_ids: tuple[str, ...] = ()
-    images: tuple[bytes, ...] = ()
+    @cached_property
+    def images(self) -> tuple[bytes, ...]:
+        return tuple(p.data for p in self.parts if isinstance(p, ImagePart))
 
     @cached_property
     def image_tokens(self) -> int:
-        """Count patches only when the budget needs them."""
         return sum(map(count_image_tokens, self.images))
+
+    @property
+    def tool_call_ids(self) -> tuple[str, ...]:
+        return tuple(
+            p.call_id
+            for p in self.parts
+            if isinstance(p, (ToolCallPart, ToolResultPart))
+        )
+
+    @cached_property
+    def wire(self) -> tuple[dict[str, Any], ...]:
+        return self._render(inline=False)
 
     @cached_property
     def inline_wire(self) -> tuple[dict[str, Any], ...]:
-        """Keep the Base64 payload only for the lifetime of this message."""
-        return self.image_wire(inline=True) if self.images else self.wire
+        return self._render(inline=True) if self.images else self.wire
 
-    def image_wire(self, *, inline: bool) -> tuple[dict[str, Any], ...]:
-        """Replace image slots in order without modifying the original message."""
-        images = iter(self.images)
+    def _render(self, *, inline: bool) -> tuple[dict[str, Any], ...]:
+        if self.role == "assistant":
+            message: dict[str, Any] = {"role": "assistant", "content": None}
+            for part in self.parts:
+                if isinstance(part, TextPart):
+                    message["content"] = part.text
+                elif isinstance(part, ThinkingPart):
+                    message["reasoning_content"] = part.text
+                elif isinstance(part, ToolCallPart):
+                    args = part.arguments
+                    message.setdefault("tool_calls", []).append(
+                        function_call(
+                            part.call_id,
+                            part.name,
+                            dict(args) if isinstance(args, Mapping) else args,
+                        )
+                    )
+            return (message,)
 
-        def render(part: dict[str, Any]) -> dict[str, Any]:
-            if part["type"] != "image_url":
-                return part
-            if not inline:
-                return {"type": "text", "text": IMAGE_OMITTED}
-            data = base64.b64encode(next(images)).decode("ascii")
-            return _image_part(f"data:image/png;base64,{data}")
+        items = []
+        if self.system is not None:
+            items.append({"role": "system", "content": self.system})
+        content = []
+        for part in self.parts:
+            if isinstance(part, ToolResultPart):
+                items.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": part.call_id,
+                        "content": part.content,
+                    }
+                )
+            elif isinstance(part, (TextPart, RetryPart)):
+                content.append({"type": "text", "text": part.text})
+            elif isinstance(part, ImagePart):
+                url = (
+                    f"data:image/png;base64,{base64.b64encode(part.data).decode('ascii')}"
+                    if inline
+                    else f"{IMAGE_PLACEHOLDER_PREFIX}{file_id_for(part.data)}"
+                )
+                content.append({"type": "image_url", "image_url": {"url": url}})
+        if content:
+            items.append(
+                {
+                    "role": "user",
+                    "content": content[0]["text"] if len(content) == 1 else content,
+                }
+            )
+        return tuple(items)
 
-        return tuple(
-            {**item, "content": [render(p) for p in item["content"]]}
-            if isinstance(item["content"], list)
-            else item
-            for item in self.wire
-        )
 
-
-def _image_part(url: str) -> dict[str, Any]:
-    return {"type": "image_url", "image_url": {"url": url}}
-
-
-def _frame(tag: str, attributes: str, fid: str) -> list[dict[str, Any]]:
-    return [
-        {"type": "text", "text": f'<{tag} {attributes} file_id="{fid}">'},
-        _image_part(f"{IMAGE_PLACEHOLDER_PREFIX}{fid}"),
-        {"type": "text", "text": f"</{tag}>"},
-    ]
+def _frame(tag: str, attributes: str, image: bytes, fid: str) -> tuple[Part, ...]:
+    return (
+        TextPart(f'<{tag} {attributes} file_id="{fid}">'),
+        ImagePart(image, "image/png"),
+        TextPart(f"</{tag}>"),
+    )
 
 
 def parse_opening_cameras(
@@ -168,24 +213,21 @@ def opening_message(
     """Build the opening [system, user] logical message (with optional step=0 images)."""
     text = f"{user_message}\n\n{initial_observation_text}"
     images = tuple(map(bytes, initial_images))
-    content: str | list[dict[str, Any]] = text
+    parts: list[Part] = [TextPart(text + "\n" if images else text)]
     if images:
         cameras = parse_opening_cameras(
             initial_observation_text, len(images), initial_image_cameras
         )
-        content = [{"type": "text", "text": text + "\n"}]
         for image, camera in zip(images, cameras, strict=True):
-            content.extend(
-                _frame("observation", f'step="0" camera="{camera}"', file_id_for(image))
+            parts.extend(
+                _frame(
+                    "observation",
+                    f'step="0" camera="{camera}"',
+                    image,
+                    file_id_for(image),
+                )
             )
-    return LogicalMessage(
-        kind="opening",
-        wire=(
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": content},
-        ),
-        images=images,
-    )
+    return LogicalMessage("user", tuple(parts), "opening", system_prompt)
 
 
 def function_call(call_id: str, name: str, arguments: Any) -> dict[str, Any]:
@@ -208,14 +250,19 @@ def assistant_message(
     clean_reasoning = (
         reasoning_content.strip() if isinstance(reasoning_content, str) else ""
     )
-    msg: dict[str, Any] = {"role": "assistant", "content": clean_content or None}
+    parts: list[Part] = []
+    if clean_content:
+        parts.append(TextPart(clean_content))
     if clean_reasoning:
-        msg["reasoning_content"] = clean_reasoning
-    call_ids: list[str] = []
-    if tool_calls:
-        msg["tool_calls"] = tool_calls
-        call_ids = [str(call.get("id") or "") for call in tool_calls]
-    return LogicalMessage(kind="assistant", wire=(msg,), tool_call_ids=tuple(call_ids))
+        parts.append(ThinkingPart(clean_reasoning))
+    for call in tool_calls or ():
+        fn = call.get("function") or {}
+        parts.append(
+            ToolCallPart(
+                str(call.get("id") or ""), fn.get("name", ""), fn.get("arguments", "")
+            )
+        )
+    return LogicalMessage("assistant", tuple(parts), "assistant")
 
 
 def tool_return_message(
@@ -233,30 +280,22 @@ def tool_return_message(
         separators=(",", ":"),
         ensure_ascii=False,
     )
-    wire: list[dict[str, Any]] = [
-        {"role": "tool", "tool_call_id": tool_call_id, "content": payload}
-    ]
-    if ids:
-        parts = [{"type": "text", "text": TOOL_RESPONSE_OPEN}]
+    parts: list[Part] = [ToolResultPart(tool_call_id, tool_name, payload)]
+    if frames:
+        parts.append(TextPart(TOOL_RESPONSE_OPEN))
         attrs = f'tool_name="{tool_name}" tool_call_id="{tool_call_id}"'
-        for fid in ids:
-            parts.extend(_frame("tool_result", attrs, fid))
-        parts.append({"type": "text", "text": TOOL_RESPONSE_CLOSE})
-        wire.append({"role": "user", "content": parts})
-    return LogicalMessage("tool", tuple(wire), (tool_call_id,), frames)
+        for frame, fid in zip(frames, ids, strict=True):
+            parts.extend(_frame("tool_result", attrs, frame, fid))
+        parts.append(TextPart(TOOL_RESPONSE_CLOSE))
+    return LogicalMessage("user", tuple(parts), "tool")
 
 
 def retry_message(feedback: str) -> LogicalMessage:
-    """Build Pydantic AI's RetryPromptPart user feedback message."""
-    return LogicalMessage(
-        kind="retry",
-        wire=(
-            {
-                "role": "user",
-                "content": f"Validation feedback:\n{feedback}\n\nFix the errors and try again.",
-            },
-        ),
+    """Nothing ran. Use the same user feedback as the Pydantic AI retry."""
+    part = RetryPart(
+        f"Validation feedback:\n{feedback}\n\nFix the errors and try again."
     )
+    return LogicalMessage("user", (part,), "retry")
 
 
 def template_message(raw: dict[str, Any]) -> dict[str, Any]:

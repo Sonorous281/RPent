@@ -18,11 +18,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import InitVar, dataclass, field
+from dataclasses import InitVar, dataclass, field, replace
 from typing import Any, Literal
 
 from jsonschema import Draft202012Validator
 
+from rpent.planner.context import BaseContextStrategy, Request
 from rpent.planner.utils.sdk import json_object
 from rpent.r1.compaction import (
     R1_CONTEXT,
@@ -41,6 +42,21 @@ from rpent.r1.validation import (
     DEFAULT_MAX_PARALLEL_READ_CALLS,
     validate_tool_calls_batch,
 )
+
+
+@dataclass(frozen=True)
+class R1Request(Request):
+    """The selected items retain their cached, ordered image frames."""
+
+    items: tuple[LogicalMessage, ...]
+    input_tokens: int | None = None
+
+    def wire_messages(self, *, inline_base64: bool = False) -> list[dict[str, Any]]:
+        return [
+            item
+            for msg in self.items
+            for item in (msg.inline_wire if inline_base64 else msg.wire)
+        ]
 
 
 @dataclass
@@ -154,17 +170,19 @@ class EpisodeConversation:
 
     def wire_messages(self, *, inline_base64: bool = False) -> list[dict[str, Any]]:
         """Render the active prompt and cache encoded PNGs only while visible."""
-        return [
-            item
-            for msg in self.messages
-            for item in (msg.inline_wire if inline_base64 else msg.wire)
-        ]
+        return self.request().wire_messages(inline_base64=inline_base64)
+
+    def request(self) -> R1Request:
+        """Snapshot the visible history without triggering another compaction."""
+        return R1Request(self.messages[0].system or "", tuple(self.messages))
 
     def chat_payload(self, *, current_tokens: int | None = None) -> dict[str, Any]:
-        """Compact before generation, using the measured prompt length when available."""
-        if len(self.messages) > 1:
-            self.maybe_compact(current_tokens)
-        return {"messages": self.wire_messages(inline_base64=True), "tools": self.tools}
+        """Render the same selected history for a trainer-driven turn."""
+        request = R1ContextStrategy().build_request(self, current_tokens=current_tokens)
+        return {
+            "messages": request.wire_messages(inline_base64=True),
+            "tools": self.tools,
+        }
 
     def maybe_compact(
         self,
@@ -313,3 +331,26 @@ class EpisodeConversation:
         if retry:
             self.append_retry_feedback(err_msg)
         return err_kind, err_msg, None, retry
+
+
+class R1ContextStrategy(BaseContextStrategy[EpisodeConversation]):
+    """Select the next tool prompt without rerunning tools or rebuilding a transcript."""
+
+    name = "r1"
+    policy_mode = "tools"
+
+    def build_request(
+        self, ctx: EpisodeConversation, *, current_tokens: int | None = None
+    ) -> R1Request:
+        """Apply the R1 threshold once. The caller can supply measured token usage."""
+        if self.token_counter is None:
+            if len(ctx.messages) > 1:
+                ctx.maybe_compact(current_tokens)
+            return ctx.request()
+
+        request = ctx.request()
+        measured = self.validate(request)
+        if ctx.maybe_compact(measured):
+            request = ctx.request()
+            measured = self.validate(request)
+        return replace(request, input_tokens=measured)

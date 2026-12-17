@@ -127,6 +127,7 @@ def _run(
     failure=None,
     episode=None,
     count_prompt_tokens=None,
+    model_settings=None,
 ):
     episode = episode or _episode()
     history = episode.conversation
@@ -206,6 +207,7 @@ def _run(
                     max_turns=limit,
                     max_tokens=8192,
                     count_prompt_tokens=count_prompt_tokens,
+                    model_settings=model_settings,
                     budget_exhausted=lambda: failure == "budget",
                 )
             finally:
@@ -722,3 +724,44 @@ def test_agent_grades_once_before_closing(at_limit, verdict):
     if at_limit:
         assert result.finish_result["termination_reason"] == "environment_step_limit"
     episode.client.finalize_episode.assert_awaited_once_with("http://test", "one")
+
+
+def test_session_applies_sampling_settings_without_replacing_the_episode():
+    settings = {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "seed": 0,
+        "extra_body": {
+            "top_k": 20,
+            "chat_template_kwargs": {"preserve_thinking": True},
+        },
+    }
+    requests, _, _ = _run([("stop", [], 10)], model_settings=settings)
+    (request,) = requests
+    assert (request["temperature"], request["top_p"], request["seed"]) == (1.0, 0.95, 0)
+    assert request["top_k"] == 20
+    assert request["chat_template_kwargs"] == {"preserve_thinking": True}
+    assert request["max_completion_tokens"] == 8192
+    assert request["messages"][0] == {"role": "system", "content": "system"}
+    assert "messages" not in settings["extra_body"]
+
+
+def test_stable_call_ids_match_image_links_without_changing_sdk_dispatch():
+    calls = [
+        _call("segment", index, {"prompt": name})
+        for index, name in enumerate(("cup", "dish"))
+    ]
+    for index, call in enumerate(calls):
+        call["id"] = f"random-{index}"
+    episode = _episode(max_parallel_read_calls=2, stable_tool_call_ids=True)
+    requests, batches, _ = _run(
+        [("tool_calls", calls, 100), ("tool_calls", calls, 100), ("stop", [], 20)],
+        episode=episode,
+    )
+    assert len(batches) == 2
+    for turn in range(2):
+        assistant, first, frame, second, other = requests[turn + 1]["messages"][-5:]
+        for i, (result, image) in enumerate(((first, frame), (second, other))):
+            cid = f"call_{turn}_{i}"
+            assert assistant["tool_calls"][i]["id"] == result["tool_call_id"] == cid
+            assert f'tool_call_id="{cid}"' in str(image)

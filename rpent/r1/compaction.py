@@ -23,7 +23,8 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from rpent.r1.messages import LogicalMessage
+from rpent.planner.context import ImagePart, TextPart, ThinkingPart
+from rpent.r1.messages import IMAGE_OMITTED, LogicalMessage
 
 
 @dataclass(frozen=True)
@@ -167,21 +168,20 @@ def _prune(messages: list[LogicalMessage], cfg: CompactionConfig) -> bool:
             if images:
                 images -= 1
                 continue
-            messages[i] = replace(msg, wire=msg.image_wire(inline=False), images=())
+            parts = tuple(
+                TextPart(IMAGE_OMITTED) if isinstance(p, ImagePart) else p
+                for p in msg.parts
+            )
+            messages[i] = replace(msg, parts=parts)
             changed = True
-        elif (
-            i
-            and msg.kind == "assistant"
-            and any(w.get("reasoning_content") for w in msg.wire)
-        ):
+        elif i and any(isinstance(p, ThinkingPart) for p in msg.parts):
             if thinking:
                 thinking -= 1
                 continue
-            wire = tuple(
-                {k: v for k, v in item.items() if k != "reasoning_content"}
-                for item in msg.wire
+            messages[i] = replace(
+                msg,
+                parts=tuple(p for p in msg.parts if not isinstance(p, ThinkingPart)),
             )
-            messages[i] = replace(msg, wire=wire)
             changed = True
     return changed
 

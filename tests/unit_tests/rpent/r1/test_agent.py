@@ -128,6 +128,7 @@ def _run(
     episode=None,
     count_prompt_tokens=None,
     model_settings=None,
+    thinking_enabled=True,
 ):
     episode = episode or _episode()
     history = episode.conversation
@@ -208,6 +209,7 @@ def _run(
                     max_tokens=8192,
                     count_prompt_tokens=count_prompt_tokens,
                     model_settings=model_settings,
+                    thinking_enabled=thinking_enabled,
                     budget_exhausted=lambda: failure == "budget",
                 )
             finally:
@@ -765,3 +767,20 @@ def test_stable_call_ids_match_image_links_without_changing_sdk_dispatch():
             cid = f"call_{turn}_{i}"
             assert assistant["tool_calls"][i]["id"] == result["tool_call_id"] == cid
             assert f'tool_call_id="{cid}"' in str(image)
+
+
+@pytest.mark.parametrize(
+    "thinking,effort", [(True, "medium"), (False, "none"), (None, None)]
+)
+def test_model_default_effort_sends_no_override(thinking, effort):
+    requests, _, _ = _run(
+        [("tool_calls", [_call("view_env")], 100), ("stop", [], 20)],
+        thinking_enabled=thinking,
+    )
+    for request in requests:
+        if effort is None:
+            assert "reasoning_effort" not in request
+        else:
+            assert request["reasoning_effort"] == effort
+    if thinking is not False:
+        assert requests[-1]["messages"][2]["reasoning_content"] == "thought-0"

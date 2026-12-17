@@ -30,7 +30,7 @@ from pydantic_ai import (
     Tool,
     UsageLimits,
 )
-from pydantic_ai.capabilities import AbstractCapability, Thinking
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 from pydantic_ai.messages import ModelRequest, ModelResponse, RetryPromptPart
@@ -61,7 +61,7 @@ async def run_r1_session(
     model_client: AsyncOpenAI,
     max_turns: int,
     max_tokens: int,
-    thinking_enabled: bool = True,
+    thinking_enabled: bool | None = True,
     model_name: str = "qwen",
     model_settings: OpenAIChatModelSettings | None = None,
     budget_exhausted: Callable[[], bool] | None = None,
@@ -72,7 +72,8 @@ async def run_r1_session(
     The caller owns the model client, its request timeout and the simulator
     session. Automatic transport retries could repeat a sampled turn.
     Pass sampling options through model_settings. The session controls the
-    output budget, thinking mode, and tool concurrency.
+    output budget and tool concurrency. Set thinking_enabled=None to leave
+    the provider or chat template in charge of reasoning effort.
     Supply the model's prompt counter to include the latest observations and
     reserve the full output budget. Otherwise use the API's previous usage.
     """
@@ -92,16 +93,17 @@ async def run_r1_session(
     settings = OpenAIChatModelSettings(**(model_settings or {}))
     settings.update(
         max_tokens=max_tokens,
-        openai_reasoning_effort="medium" if thinking_enabled else "none",
         parallel_tool_calls=history.max_parallel_read_calls > 1,
     )
+    if thinking_enabled is not None:
+        settings["openai_reasoning_effort"] = "medium" if thinking_enabled else "none"
     agent = Agent(
         OpenAIChatModel(model_name, provider=provider),
         system_prompt=history.system_prompt,
         toolsets=[tools.toolset],
         retries={"output": 0},
         model_settings=settings,
-        capabilities=[tools, Thinking("medium" if thinking_enabled else False)],
+        capabilities=[tools],
     )
     try:
         # Count completed model turns. A rejected context can be retried once.

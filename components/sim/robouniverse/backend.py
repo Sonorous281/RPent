@@ -23,6 +23,7 @@ import json
 import os
 import sys
 import tempfile
+from contextlib import nullcontext
 from multiprocessing.connection import Connection
 from pathlib import Path
 from types import ModuleType
@@ -244,10 +245,27 @@ def _public_observation(
     return {"rgb": rgb, "joint_position": joint_position, "step": step}
 
 
-def _official_verdict(backend: Any, spec: dict[str, Any], work_dir: Path) -> str:
+def _official_verdict(
+    backend: Any, spec: dict[str, Any], work_dir: Path, timeout_s: float
+) -> str:
     with tempfile.TemporaryDirectory(prefix="evidence-", dir=work_dir) as path:
         evidence = Path(path)
-        exported = backend.export_evidence(evidence)
+        # Newer task archives bound simulator replies separately during export.
+        # Use the archive's own deadline only while it collects evidence.
+        try:
+            from embody_data.harbor.grading_runtime import export_window
+        except ModuleNotFoundError as exc:
+            if exc.name not in (
+                "embody_data",
+                "embody_data.harbor",
+                "embody_data.harbor.grading_runtime",
+            ):
+                raise
+            window = nullcontext()
+        else:
+            window = export_window(timeout_s)
+        with window:
+            exported = backend.export_evidence(evidence)
         if not exported or not exported.get("files"):
             raise ValueError("RoboUniverse export_evidence returned no files")
         evaluate = _workspace_entrypoint(spec["evaluator_entrypoint"])
@@ -533,7 +551,7 @@ def _serve(connection: Connection) -> None:
                 continue
             if operation in ("finish", "probe_success"):
                 verdict = confirmed_verdict or _official_verdict(
-                    backend, spec, work_dir
+                    backend, spec, work_dir, request["grading_timeout_s"]
                 )
                 if operation == "finish" or verdict == "success":
                     confirmed_verdict = verdict

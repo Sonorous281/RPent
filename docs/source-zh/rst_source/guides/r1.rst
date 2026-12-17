@@ -152,6 +152,8 @@ RoboDojo、RoboLab 和 RoboUniverse 需要 Isaac Sim。阅读并接受 NVIDIA Om
 
    连续运行同一任务时，可在 ``task`` 中设置 ``"reuse_runtime": true`` 复用仿真进程。达到步数上限时会自动判定结果。训练程序再次请求判定时，只会读到已有结果。
 
+   服务默认最多等待 1,800 秒获取判定结果。启动服务前可设置 ``RPENT_ROBOUNIVERSE_GRADING_TIMEOUT_S`` 调整上限。训练程序的 HTTP 读取超时时间应长于此上限。
+
 .. dropdown:: 用本地规划器试跑一个任务
 
    如果只想试跑一个任务，可以直接用 ``rpent`` 启动 ManiSkill、RoboPaint 或 RoboUniverse。下面以 ManiSkill 为例。安装上面的 ``robot-maniskill``，按 :doc:`规划器配置 <configure_planner>` 准备凭据。无需启动 ``rpent-r1 serve``。

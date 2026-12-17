@@ -277,6 +277,50 @@ def test_joint_readback_follows_action_order_even_for_equal_widths(episode_files
         session.close()
 
 
+@pytest.mark.parametrize("seconds", [None, "1200"])
+def test_grading_uses_task_export_window_only_for_evidence(
+    episode_files, tmp_path, monkeypatch, seconds
+):
+    """A long export must reach the task backend's own reply deadline."""
+    package = tmp_path / "embody_data" / "harbor"
+    package.mkdir(parents=True)
+    (package / "grading_runtime.py").write_text(
+        """\
+import os
+from contextlib import contextmanager
+from pathlib import Path
+
+@contextmanager
+def export_window(seconds):
+    with Path(os.environ["RPENT_FIXTURE_GRADING_LOG"]).open("a") as f:
+        print(seconds, file=f, flush=True)
+        yield
+        print("restored", file=f)
+"""
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+    key = "RPENT_ROBOUNIVERSE_GRADING_TIMEOUT_S"
+    if seconds is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, seconds)
+    session = RoboUniverseSession({"case": "sample"}, 2, **episode_files["runtime"])
+    try:
+        assert not session.probe_success()
+        session.step_joints([1.0] * 9)
+        assert session.finish() == {"verdict": "success"}
+    finally:
+        session.close()
+    expected = [str(float(seconds or 1800)), "restored", "grader"]
+    assert episode_files["grading_log"].read_text().splitlines() == expected * 2
+
+
+def test_grading_rejects_an_unbounded_timeout(episode_files, monkeypatch):
+    monkeypatch.setenv("RPENT_ROBOUNIVERSE_GRADING_TIMEOUT_S", "nan")
+    with pytest.raises(ValueError, match="GRADING_TIMEOUT"):
+        RoboUniverseSession({"case": "sample"}, 2, **episode_files["runtime"]).close()
+
+
 def test_session_rejects_an_unpublished_seed(episode_files: dict) -> None:
     """A supplied seed is validated against the selected episode manifest."""
     with pytest.raises(ValueError, match="seed 4"):

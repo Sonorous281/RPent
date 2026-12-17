@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import os
 import pickle
 import re
@@ -34,7 +35,6 @@ from rpent.components.env.isaac import require_isaac_eula
 
 _STARTUP_TIMEOUT_S = 300.0
 _OPERATION_TIMEOUT_S = 120.0
-_GRADING_TIMEOUT_S = 600.0
 _CLOSE_TIMEOUT_S = 10.0
 
 
@@ -110,6 +110,13 @@ class RoboUniverseSession:
         device = 0 if gpu is None else gpu
         if type(device) is not int or device < 0:
             raise ValueError("Invalid device index")
+        self._grading_timeout_s = float(
+            os.environ.get("RPENT_ROBOUNIVERSE_GRADING_TIMEOUT_S", "1800")
+        )
+        if not math.isfinite(self._grading_timeout_s) or self._grading_timeout_s <= 0:
+            raise ValueError(
+                "RPENT_ROBOUNIVERSE_GRADING_TIMEOUT_S must be finite and positive"
+            )
         env = dict(os.environ)
         interpreter = os.path.expanduser(os.fspath(sim_python))
         if os.sep in interpreter:
@@ -170,6 +177,7 @@ class RoboUniverseSession:
                     "rlinf_root": str(upstream),
                     "work_dir": str(work_dir),
                     "device": device,
+                    "grading_timeout_s": self._grading_timeout_s,
                 },
                 timeout=_STARTUP_TIMEOUT_S,
             )
@@ -310,7 +318,7 @@ class RoboUniverseSession:
             return self._verdict == "success"
         if self._grading_error is not None:
             raise self._grading_error
-        result = self._request("probe_success", timeout=_GRADING_TIMEOUT_S)
+        result = self._request("probe_success", timeout=self._grading_timeout_s)
         if isinstance(result, dict) and result.get("confirmed_success") is True:
             self._verdict = "success"
             return True
@@ -322,7 +330,7 @@ class RoboUniverseSession:
             raise self._grading_error
         if self._verdict is None:
             try:
-                self._verdict = self._request("finish", timeout=_GRADING_TIMEOUT_S)
+                self._verdict = self._request("finish", timeout=self._grading_timeout_s)
             except RoboUniverseGradingError as exc:
                 self._grading_error = exc
                 raise

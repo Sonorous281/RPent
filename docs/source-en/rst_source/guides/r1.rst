@@ -196,6 +196,10 @@ NVIDIA Omniverse license agreement, set ``OMNI_KIT_ACCEPT_EULA=Y`` on the servic
    consecutive runs of one case. The verifier grades the episode at the step
    limit. A later request for the verdict returns the existing result.
 
+   By default, the service waits up to 1,800 seconds for a verdict. To change
+   this limit, set ``RPENT_ROBOUNIVERSE_GRADING_TIMEOUT_S`` before starting
+   the service. Set the trainer's HTTP read timeout to exceed this limit.
+
 .. dropdown:: Try a task with a local planner
 
    To try one task in ManiSkill, RoboPaint or RoboUniverse, run ``rpent``

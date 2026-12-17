@@ -173,9 +173,9 @@ def resolve_policy_options(args: Namespace, robot: RobotSpec) -> ResolvedPolicyC
         )
 
     if strategy is not None:
-        if policy_mode != "code":
+        if policy_mode != strategy.policy_mode:
             raise ValueError(
-                f"--context-strategy {strategy.name} requires --policy-mode code, "
+                f"--context-strategy {strategy.name} requires --policy-mode {strategy.policy_mode}, "
                 f"got {policy_mode!r}"
             )
         if planner not in CONTEXT_PLANNERS:

@@ -37,8 +37,11 @@ from rpent.planner.context.types import (
     InputTokenBudgetExceeded,
     InvalidRequestError,
     Item,
+    RetryPart,
     TextPart,
+    ThinkingPart,
     ToolCallPart,
+    ToolResultPart,
     dump_json_strict,
     estimate_tokens,
     infer_image_media_type,
@@ -143,9 +146,56 @@ def test_validate_request_accepts_valid_multi_turn_and_enforces_invariants() -> 
         _req(Item(role="user", parts=(TextPart(""),))),
         _req(Item(role="user", parts=(ImagePart(data=b""),))),
         _req(Item(role="assistant", parts=(ImagePart(data=_PNG_HEADER),))),
-        _req(Item(role="user", parts=(ToolCallPart("c1", "python", {}),))),  # type: ignore[arg-type]
+        _req(Item(role="user", parts=(ToolCallPart("c1", "python", {}),))),
         _req(Item(role="assistant", parts=(TextPart("ending on assistant"),))),
     ]
     for bad in invalid_cases:
         with pytest.raises(InvalidRequestError):
             validate_request(bad)
+
+
+def test_tools_history_counts_the_rendered_request_and_scopes_ids_to_a_turn() -> None:
+    call = Item("assistant", (ThinkingPart("check"), ToolCallPart("x", "look", "{}")))
+    result = Item("user", (ToolResultPart("x", "look", "seen"), ImagePart(_PNG_HEADER)))
+    request = _req(call, result, call, result)
+    with pytest.raises(InvalidRequestError):
+        validate_request(request)
+    assert (
+        validate_request(
+            request, policy_mode="tools", token_counter=lambda _: 7, max_input_tokens=7
+        )
+        == 7
+    )
+    with pytest.raises(InputTokenBudgetExceeded):
+        validate_request(
+            request, policy_mode="tools", token_counter=lambda _: 8, max_input_tokens=7
+        )
+
+
+def test_only_a_rejected_batch_can_skip_tool_results() -> None:
+    first = ToolCallPart("x", "look", "{")
+    call = Item("assistant", (first, ToolCallPart("y", "look", "{}")))
+    result = Item("user", (ToolResultPart("x", "look", "seen"),))
+    retry = Item("user", (RetryPart("Fix the arguments."),))
+    assert validate_request(_req(call, retry), policy_mode="tools") > 0
+    for invalid in (
+        _req(result),
+        _req(retry),
+        _req(call, result, retry),
+        _req(call, Item("user", (TextPart("oops"),))),
+        _req(call, result, result),
+        _req(call, Item("user", (ToolResultPart("x", "other"),))),
+        _req(Item("user", (ThinkingPart("bad role"),))),
+    ):
+        with pytest.raises(InvalidRequestError):
+            validate_request(invalid, policy_mode="tools")
+
+
+def test_builtin_code_strategy_uses_a_supplied_counter() -> None:
+    from rpent.planner.context import ReconstructedHistoryStrategy
+
+    strategy = ReconstructedHistoryStrategy(token_counter=lambda req: len(req.system))
+    request = _req(Item("user", (TextPart("hello"),)))
+    assert strategy.validate(request, max_input_tokens=3) == 3
+    with pytest.raises(InputTokenBudgetExceeded):
+        strategy.validate(request, max_input_tokens=2)

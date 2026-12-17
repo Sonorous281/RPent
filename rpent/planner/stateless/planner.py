@@ -48,7 +48,6 @@ from rpent.planner.context.strategy import (
     ExecutionLimits,
     TokenBudget,
     TurnContext,
-    validate_request,
 )
 from rpent.planner.context.types import (
     DEFAULT_MAX_CELLS,
@@ -143,6 +142,8 @@ class StatelessPlanner(Planner):
         self.strategy = (
             strategy if strategy is not None else ReconstructedHistoryStrategy()
         )
+        if self.strategy.policy_mode != "code":
+            raise ValueError("StatelessPlanner requires a code policy strategy")
         self.context_window = (
             DEFAULT_MAX_INPUT_TOKENS if context_window is None else int(context_window)
         )
@@ -388,7 +389,7 @@ class StatelessPlanner(Planner):
         )
         try:
             request = self.strategy.build_request(ctx)
-            validate_request(request, max_input_tokens=self.context_window)
+            self.strategy.validate(request, max_input_tokens=self.context_window)
         except InputTokenBudgetExceeded as exc:
             self._halt(state, "token_window_exceeded", detail=str(exc))
             return None

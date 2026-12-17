@@ -189,15 +189,32 @@ class ObservationSnapshot:
 
 
 @dataclass(frozen=True)
+class ThinkingPart:
+    """Assistant reasoning that may be removed independently of its tool calls."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class RetryPart:
+    """Validation feedback for a rejected batch in which no call ran."""
+
+    text: str
+
+
+@dataclass(frozen=True)
 class ToolCallPart:
-    """Model-emitted tool invocation part with immutable arguments."""
+    """A tool invocation. Keep raw JSON intact, including invalid arguments."""
 
     call_id: str
     name: str
-    arguments: Mapping[str, Any] = field(default_factory=dict)
+    arguments: Mapping[str, Any] | str = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "arguments", MappingProxyType(dict(self.arguments)))
+        if isinstance(self.arguments, Mapping):
+            object.__setattr__(
+                self, "arguments", MappingProxyType(dict(self.arguments))
+            )
 
 
 @dataclass(frozen=True)
@@ -210,7 +227,7 @@ class ToolResultPart:
     is_error: bool = False
 
 
-Part = Union[TextPart, ImagePart]
+Part = Union[TextPart, ImagePart, ThinkingPart, ToolCallPart, ToolResultPart, RetryPart]
 
 
 @dataclass(frozen=True)

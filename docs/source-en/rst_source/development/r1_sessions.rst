@@ -155,6 +155,30 @@ default model name is ``qwen``. To select another model, pass ``model_name`` to
 Call ``result = await run_agent(endpoint, task, model_client)`` to run one episode.
 Your trainer closes the model client after use.
 
+.. dropdown:: How do I use my trainer's sampling settings?
+
+   Pass your trainer's settings to ``run_r1_session`` as ``model_settings=settings``.
+   This example requires a server that supports ``top_k``.
+
+   .. code-block:: python
+
+      settings = {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "seed": 0,
+          "extra_body": {"top_k": 20},
+      }
+
+   Matching seeds do not guarantee identical replies.
+
+   RPent sends ``reasoning_effort="medium"`` by default.
+   To use the model template's default, pass ``thinking_enabled=None`` to
+   ``run_r1_session``. The two options can produce different prompts.
+
+   If the server generates random tool call IDs, pass ``stable_tool_call_ids=True``
+   to both ``Episode`` instances when comparing requests. The model sees IDs
+   based on turn and call order. Tools still run under the original IDs.
+
 Check the Outcome
 -----------------
 
@@ -191,9 +215,8 @@ Both paths follow these rules.
 - The context window holds 65,536 tokens. RPent compacts history when the
   estimated or measured input exceeds 48,000 tokens.
 - If the server rejects an oversized prompt, ``run_r1_session`` automatically
-  tries to compact the history. If your trainer calls the model, call
-  ``episode.conversation.maybe_compact(force=True)`` yourself. Retry generation
-  at most once, and only if the history changed. Never repeat a tool call.
+  tries to compact the history. If your trainer calls the model, it handles
+  compaction and retries. Retry only the model request. Never repeat a tool call.
 
 .. dropdown:: Which tool calls can run together?
 
@@ -218,9 +241,10 @@ Both paths follow these rules.
    definitions and images. If the compacted prompt leaves less than
    ``max_tokens`` for the reply, the session ends before sampling.
 
-   ``chat_payload()`` estimates the input size using Qwen3.5 image patches. If the
-   trainer has measured the next prompt, pass the token count including tool
-   definitions and new observations to ``chat_payload(current_tokens=n)``.
+   If your trainer calls the model, ``chat_payload()`` estimates image tokens
+   using Qwen3.5 image patches. If you measured the next prompt, pass the
+   token count including tool definitions and new observations to
+   ``chat_payload(current_tokens=n)``.
 
    RPent keeps the initial observation, the two latest messages with images, and
    the two latest reasoning blocks. It removes older images and reasoning first.

@@ -130,6 +130,25 @@ R1 是 RPent 的在线强化学习环境接口，负责提供观测、执行工�
 
 用 ``result = await run_agent(endpoint, task, model_client)`` 运行一次任务。用完后，由训练程序关闭模型客户端。
 
+.. dropdown:: 如何让 RPent 沿用训练程序的采样设置
+
+   按训练配置填写采样参数，调用 ``run_r1_session`` 时传入 ``model_settings=settings``。下例要求模型服务支持 ``top_k``。
+
+   .. code-block:: python
+
+      settings = {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "seed": 0,
+          "extra_body": {"top_k": 20},
+      }
+
+   即使种子相同，模型的两次回复也可能不同。
+
+   默认情况下，RPent 会发送 ``reasoning_effort="medium"``。如果训练程序沿用模型模板的默认设置，给 ``run_r1_session`` 传入 ``thinking_enabled=None``。两种设置生成的提示词可能不同。
+
+   逐轮比较请求时，如果服务随机生成工具调用 ID，可在两种调用方式中都用 ``stable_tool_call_ids=True`` 创建 ``Episode``。模型看到的 ID 取决于轮次和调用顺序，工具仍按原始 ID 执行。
+
 判断任务是否成功
 ----------------
 
@@ -145,11 +164,11 @@ R1 是 RPent 的在线强化学习环境接口，负责提供观测、执行工�
 工具调用和上下文压缩
 --------------------
 
-两种方式都遵循以下规则。
+两种调用方式都遵循以下规则。
 
 - 默认每轮最多调用一次工具。参数校验失败时，RPent 会把纠错提示放进下一轮请求。模型有一次纠错机会，下一次调用通过校验后，纠错次数重置。
 - 上下文窗口为 65,536 个 token，预估或实测的输入长度超过 48,000 个 token 时压缩历史。
-- 模型服务因输入过长拒绝请求时，``run_r1_session`` 会自动尝试压缩历史。逐轮调用时，训练程序需要调用 ``episode.conversation.maybe_compact(force=True)``。只有历史发生变化时才重试生成，最多一次。不要重复执行工具。
+- 模型服务因输入过长拒绝请求时，``run_r1_session`` 会自动尝试压缩历史。逐轮调用时，由训练程序处理压缩和重试。重试时只重新生成回复，不要重复执行工具。
 
 .. dropdown:: 哪些工具可以一起调用
 
@@ -161,9 +180,9 @@ R1 是 RPent 的在线强化学习环境接口，负责提供观测、执行工�
 
 .. dropdown:: 估算输入长度和保留历史的规则
 
-   使用 ``run_r1_session`` 时，默认根据上轮用量和新观测估算输入长度。要用模型的分词器计数，给 ``count_prompt_tokens`` 传入同步函数。函数接收当前的 ``EpisodeConversation``，返回包含工具定义和图像的完整输入长度。压缩后，如果输入长度加上 ``max_tokens`` 仍超过上下文窗口，RPent 会在调用模型前结束会话。
+   由 RPent 调用模型时，``run_r1_session`` 默认根据上轮用量和新观测估算输入长度。要用模型的分词器计数，给 ``count_prompt_tokens`` 传入同步函数。函数接收当前的 ``EpisodeConversation``，返回包含工具定义和图像的完整输入长度。压缩后，如果输入长度加上 ``max_tokens`` 仍超过上下文窗口，RPent 会在调用模型前结束会话。
 
-   ``chat_payload()`` 估算输入长度时，图像按 Qwen3.5 的切块方式计数。训练程序已测得长度时，用 ``chat_payload(current_tokens=n)`` 传入包含工具定义和新观测的输入 token 数。
+   训练程序逐轮调用模型时，``chat_payload()`` 默认按 Qwen3.5 的图像切块方式估算输入长度。已测得长度时，用 ``chat_payload(current_tokens=n)`` 传入包含工具定义和新观测的输入 token 数。
 
    压缩时保留初始观测、最近两条带图消息和最近两段推理，移除更早的图像和推理。如果输入仍然过长，再删除旧消息，至少保留最近 6 条逻辑消息。每次工具调用和对应结果一起保留或删除。
 

@@ -12,24 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Standalone async rollout, evaluation, and resumable SFT trajectory collector.
+"""Run standalone episodes against a simulator and an OpenAI-compatible model.
 
-Aligned 1-to-1 with RLinf Harness v2 RL rollout (``RPentAgentLoopWorker``):
-- Identical ``EpisodeConversation`` wire format, step-0 opening images,
-  ``jaw_mm`` feedback, ``execute_actions(..., observe=...)``, deterministic
-  ``call_{turn_idx}_{idx}`` IDs, and ``base``/``dynamic`` context compaction.
-- Exact 2-stage compaction triggering (pre-turn budget trigger at 48,000 +
-  hard ``context_window - max_tokens`` guard with at most 1 forced compaction
-  and strict ``context_length_exceeded`` termination, never clamping
-  ``max_tokens``). Optional ``--compaction-tokenizer`` counts exact target
-  student (Qwen3.5) text + visual tokens even when collecting from non-Qwen
-  teachers such as DeepSeek.
-- Compaction-chain snapshots saved in ``trajectory.json`` (``schema_version: 3``)
-  so ``robots.rl.sft_export`` splits compacted episodes into independent
-  distribution-matched training chains mirroring RLinf's ``AppendOnlyHistory``.
-- Never retries non-idempotent simulator ``/execute`` calls mid-episode and
-  never persists ``infrastructure_error`` episodes as completed trajectories;
-  infra failures log to ``infra_errors.jsonl`` so ``--resume`` cleanly retries.
+Resume skips completed episodes. Infrastructure failures leave the episode
+available for a fresh attempt, without retrying simulator actions in place.
 """
 
 from __future__ import annotations
@@ -533,7 +519,11 @@ async def run_episode(
                     if should_retry:
                         last_turn_tokens = None
                         continue
-                    error_kind, error_msg, reason = err_kind, err_msg, err_kind or "tool_arguments"
+                    error_kind, error_msg, reason = (
+                        err_kind,
+                        err_msg,
+                        err_kind or "tool_arguments",
+                    )
                     break
 
                 # Never retry non-idempotent /execute mid-episode (matches RLinf):
@@ -631,7 +621,6 @@ async def run_episode(
             kind="env_setup",
         )
 
-    # SFT uses the termination reason to filter incomplete planner responses.
     termination_reason = reason
     if success and not (finalize_on_exit and error_kind is not None):
         termination_reason = "success"
@@ -788,7 +777,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--save-trajectory",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Save full message trajectories + chain snapshots + PNGs per episode for SFT",
+        help="Save trajectory.json, compaction snapshots and PNGs for each episode",
     )
     parser.add_argument("--pass-offset", type=int, default=0)
     parser.add_argument("--concurrency", type=int, default=4)

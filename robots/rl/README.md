@@ -11,7 +11,7 @@ RLinf AgentLoop / Standalone Rollout
 robots/rl/server.py  (thin CLI + re-export facade over robots/rl/pool/)
    ├── robots/rl/protocol/       (shared zero-heavy-dep wire, validation, conversation, SimPoolClient)
    ├── robots/rl/pool/           (NVML VRAM admission, PEAR FDTable/Kit/MPS/portable-cache hardening, warm UDS workers, SimPoolManager, SimPoolRouter, FastAPI app)
-   ├── robots/rl/sft/            (EndpointPool, schedule/atomic save, rollout, CleanChain SFT export, Qwen3.5 verify)
+   ├── robots/rl/sft/            (model requests, scheduling, rollout, and resume)
    ├── robots/rl/toolkit.py      (RLToolkit, ordered action-batch execution, observe=, jaw_mm)
    ├── robots/rl/perception.py   (RecordedPerception, SAM3 segmentation, RGB-D back-projection)
    ├── robots/rl/envs/
@@ -35,7 +35,6 @@ robots/rl/server.py  (thin CLI + re-export facade over robots/rl/pool/)
    A single YAML file supervises the SAM3 GPU pool and one warm `SimPoolManager` per simulator, each running under its own isolated Python venv (`envs/sam3`, `envs/libero`, `envs/robotwin`, `envs/robodojo`, `envs/robolab`, `envs/metaworld`). Reference templates:
    - `tools/rl/sim_services.example.yaml` — single-node 8-GPU layout (GPUs 0–3 RL, GPUs 4–7 sims + SAM3).
    - `tools/rl/sim_services_5env_h100.example.yaml` — dedicated 8× 80 GB H100 5-Env + 8× SAM3 node (`144` concurrent slots) paired with 6-node 27B Async GRPO.
-   - `tools/rl/sim_services_4env_sft_h100.example.yaml` — dedicated 8× 80 GB H100 4-Env + 8× SAM3 SFT collection node (`208` concurrent slots across `libero`, `robotwin`, `robolab`, `metaworld`).
    - `tools/rl/sim_services_48gpu.example.yaml` — multi-node `SimPoolRouter` + sleepable collocated pools layout.
 2. **Full-concurrency warm worker pools with crash detection & retry**:
    Each `SimPoolManager` pre-warms `workers` processes pinned round-robin across configured GPUs, matches handshakes by explicit `--worker-id`, exposes `workers_target` / `workers_total` / `workers_idle` / `active_sessions` on `GET /health`, polls `proc.poll()` every `0.5s` during startup to catch transient simulator crashes immediately (retrying up to `3×`), and guards `_replace_worker()` with an idempotent `replaced` flag so concurrent cohort aborts never leak or double-respawn workers.
@@ -218,14 +217,11 @@ RPENT_RUN_ROBOLAB_INTEGRATION=1 RPENT_ROBOLAB_GPU=4 \
   /path/to/envs/robolab/bin/python -m pytest -s -q tests/e2e_tests/robolab
 ```
 
-## Standalone Evaluation & SFT Data Collection
+## Standalone Evaluation
 
-Run standalone episodes or large-scale resumable SFT trajectory collection against any OpenAI-compatible serving endpoint (local SGLang continuous-batching replicas or remote APIs) with the exact same `rua-r1` / Harness v2 conversation, dynamic compaction (`115k/128k`, `keep_messages=10`, `keep_recent_images=4`, `keep_recent_thinking=4`), and binary transport.
-
-- For the **official 9-environment simulation benchmark suite** (`2,465` scheduled / `2,464` valid episodes across `LIBERO`, `LIBERO-PRO`, `RoboLab-120`, `RoboDojo`, `RoboUniverse`, `RoboTwin 2.0`, `MetaWorld MT50`, `ManiSkill`, and `RoboPaint OOD`, including exact task/seed definitions and checkpoint reproduction commands), see **[`eval/README.md`](../../eval/README.md)**.
-- For multi-node SFT collection and `ms-swift` export, see **[`SFT_DATA_COLLECTION.md`](./SFT_DATA_COLLECTION.md)**.
-
-Quick standalone evaluation example (`rua-r1` unified 128K TTS defaults: `T=0.6`, `top_p=0.90`, `top_k=20`, `max_tokens=8192`, `context_window=131072`, `compaction_max_tokens=115000`, `keep=10/4/4`, `max_turns=100`, `max_episode_steps=25000`, `max_parallel_read_calls=1`):
+Run all 780 LIBERO-PRO episodes with the 128K defaults. Set the URLs for your
+OpenAI-compatible model server and simulator pool, then replace the output
+and tokenizer paths.
 
 ```bash
 python -m robots.rl.rollout \
@@ -259,6 +255,10 @@ python -m robots.rl.rollout \
   --request-timeout-s 900 \
   --resume
 ```
+
+With `--save-trajectory` enabled, `--resume` skips episodes that already have a
+completed `trajectory.json`. See the [evaluation guide](../../eval/README.md)
+for the Tier-1 task lists and scoring commands.
 
 ## Multi-Node Routers & Sleepable Collocated Pools
 

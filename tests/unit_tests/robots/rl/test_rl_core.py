@@ -843,7 +843,7 @@ def test_rollout_schedule_sharding_interleaving_and_passes():
     assert len({item["episode_key"] for item in s0_cycled}) == 15
 
 
-def test_rollout_atomic_save_retry_and_sft_export(tmp_path):
+def test_rollout_atomic_save_retry_and_resume(tmp_path):
     import asyncio
     import json
 
@@ -857,7 +857,6 @@ def test_rollout_atomic_save_retry_and_sft_export(tmp_path):
         split_inline_thinking,
     )
     from robots.rl.server import BINARY_EXECUTE_MEDIA_TYPE, pack_execute_response
-    from robots.rl.sft_export import convert_trajectory
 
     assert split_inline_thinking("<think>\nplan\n</think>\ndone", None) == (
         "done",
@@ -1055,33 +1054,14 @@ def test_rollout_atomic_save_retry_and_sft_export(tmp_path):
     assert completed["libero-t0-s0__r0"]["success"] is True
 
     traj = json.loads(traj_path.read_text(encoding="utf-8"))
-    # Export to ms_swift format
-    ms_sample, drop = convert_trajectory(
-        traj, traj_dir=ep_dir, export_format="ms_swift"
-    )
-    assert drop is None and ms_sample is not None
-    assert isinstance(ms_sample["tools"], str)
-    assert len(ms_sample["images"]) == 2
-    assert sum(m["content"].count("<image>") for m in ms_sample["messages"]) == 2
-    # Trailing tool_response after final execute_actions trimmed cleanly
-    assert ms_sample["messages"][-1]["role"] == "tool_call"
-    assert ms_sample["messages"][2] == {
-        "role": "assistant",
-        "content": "<think>\nMove toward target first.\n</think>\n\n",
-    }
-    assert ms_sample["messages"][4]["role"] == "tool_response"
-    assert ms_sample["messages"][5]["role"] == "user"
-    assert "<tool_response>" in ms_sample["messages"][5]["content"]
-
-    # Export to qwen_hf format
-    hf_sample, hf_drop = convert_trajectory(
-        traj, traj_dir=ep_dir, export_format="qwen_hf"
-    )
-    assert hf_drop is None and hf_sample is not None
-    assert isinstance(
-        hf_sample["messages"][2]["tool_calls"][0]["function"]["arguments"], dict
-    )
-    assert hf_sample["messages"][2]["reasoning_content"] == "Move toward target first."
+    assert traj["outcome"] == outcome
+    assert len(traj["images"]) == 2
+    assert all((ep_dir / image).is_file() for image in traj["images"].values())
+    messages = traj["full_messages"]
+    assert messages[2]["reasoning_content"] == "Move toward target first."
+    assert messages[3]["tool_call_id"] == "call_0_0"
+    assert messages[4]["role"] == "user"
+    assert messages[-1]["tool_call_id"] == "call_1_0"
 
     # Verify HTTP 400 context-length error parser & automatic compaction recovery
     from robots.rl.rollout import _parse_context_length_error
@@ -1104,7 +1084,6 @@ def test_rollout_failover_slot_release_forced_compaction_and_terminated(tmp_path
 
     from robots.rl.conversation import CompactionConfig, EpisodeConversation
     from robots.rl.rollout import EndpointPool, _post_llm_with_retry, run_episode
-    from robots.rl.sft_export import convert_trajectory_to_samples
 
     # 1) EndpointPool failover followed by exception updates active_url_holder so release() never leaks.
     pool = EndpointPool(["http://ep-a/v1", "http://ep-b/v1"])
@@ -1266,43 +1245,6 @@ def test_rollout_failover_slot_release_forced_compaction_and_terminated(tmp_path
     assert ms_out["success"] is False
     assert ms_out["truncated"] is False
     assert ms_out["termination_reason"] == "terminated"
-
-    # 4) CleanChain rejects media-tag contamination identically for ms_swift and qwen_hf.
-    dirty_traj = {
-        "schema_version": 3,
-        "environment": "libero",
-        "outcome": {"success": True, "turns": 1, "termination_reason": "success"},
-        "tools": tools,
-        "images": {},
-        "chains": [
-            {
-                "chain_id": 0,
-                "prefix_wire_count": 2,
-                "messages": [
-                    {"role": "system", "content": "SYS"},
-                    {
-                        "role": "user",
-                        "content": "Look at literal <image> tag in prompt",
-                    },
-                    {
-                        "role": "assistant",
-                        "content": "ok",
-                        "reasoning_content": "plan",
-                    },
-                ],
-            }
-        ],
-    }
-    ms_rows, ms_drops = convert_trajectory_to_samples(
-        dirty_traj, traj_dir=tmp_path, export_format="ms_swift"
-    )
-    hf_rows, hf_drops = convert_trajectory_to_samples(
-        dirty_traj, traj_dir=tmp_path, export_format="qwen_hf"
-    )
-    assert ms_rows == [] and hf_rows == []
-    assert (
-        dict(ms_drops) == dict(hf_drops) == {"user_media_tag_contamination:<image>": 1}
-    )
 
 
 def test_stage_shm_rewrite_staged_venv(tmp_path):

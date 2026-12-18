@@ -12,13 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for Harness v2 conversation, compaction chain-splitting, rollout, server, and SFT export."""
+"""Harness v2 conversation, compaction, rollout, and simulator protocol tests."""
 
 from __future__ import annotations
 
 import io
 import json
-from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -40,7 +39,6 @@ from robots.rl.server import (
     pack_execute_response,
     unpack_execute_response,
 )
-from robots.rl.sft_export import convert_trajectory_to_samples
 
 
 def _make_png(
@@ -123,9 +121,7 @@ def test_validate_rejects_nan_and_short_box() -> None:
     assert err_kind2 == "tool_arguments"
 
 
-def test_compaction_records_clean_chain_snapshots_and_sft_masks_prefix(
-    tmp_path: Path,
-) -> None:
+def test_compaction_prunes_only_the_active_history() -> None:
     img0 = _make_png(512, 512, (1, 2, 3))
     img1 = _make_png(512, 512, (4, 5, 6))
     img2 = _make_png(512, 512, (7, 8, 9))
@@ -218,163 +214,16 @@ def test_compaction_records_clean_chain_snapshots_and_sft_masks_prefix(
     assert chains[1]["turn_indices"] == [2]
     assert chains[1]["prefix_wire_count"] > 2
 
-    # Save PNGs and verify SFT chain-split export
-    img_dir = tmp_path / "images"
-    img_dir.mkdir()
-    image_map: dict[str, str] = {}
-    for fid, raw in conv.all_images_by_id().items():
-        (img_dir / f"{fid}.png").write_bytes(raw)
-        image_map[fid] = f"images/{fid}.png"
-
-    traj = {
-        "schema_version": 3,
-        "episode_key": "ep0",
-        "query_id": "q0",
-        "environment": "libero",
-        "model": {"name": "deepseek-v4.1-flash"},
-        "outcome": {"success": True, "turns": 3, "termination_reason": "success"},
-        "tools": SAMPLE_TOOLS,
-        "images": image_map,
-        "compaction_events": conv.compaction_events,
-        "chains": chains,
-        "full_messages": conv.full_wire_messages(),
-        "compacted_messages": conv.wire_messages(),
-    }
-
-    samples, drops = convert_trajectory_to_samples(
-        traj, traj_dir=tmp_path, export_format="ms_swift", include_metadata=True
-    )
-    assert not drops
-    assert len(samples) == 2
-
-    # Chain 0: turns 0 & 1 supervised; top-level null ("step": null) stripped!
-    s0 = samples[0][0]
-    assert s0["metadata"]["chain_id"] == 0
-    assert s0["metadata"]["supervised_turns"] == 2
-    assert s0["metadata"]["prefix_masked_turns"] == 0
-    asst_s0 = [m for m in s0["messages"] if m["role"] == "assistant"]
-    tc_s0 = [m for m in s0["messages"] if m["role"] == "tool_call"]
-    assert all(m.get("loss") is not False for m in asst_s0 + tc_s0)
-    assert "step" not in json.loads(tc_s0[0]["content"])["arguments"]
-
-    # Chain 1: carried-over turns 0 & 1 have loss=False on BOTH assistant and tool_call;
-    # turn 2 (post-compaction) is supervised (loss omitted), and [image omitted] appears in prefix!
-    s1 = samples[1][0]
-    assert s1["metadata"]["chain_id"] == 1
-    assert s1["metadata"]["prefix_masked_turns"] == 2
-    assert s1["metadata"]["supervised_turns"] == 1
-    asst_s1 = [m for m in s1["messages"] if m["role"] == "assistant"]
-    tc_s1 = [m for m in s1["messages"] if m["role"] == "tool_call"]
-    assert [m.get("loss") for m in asst_s1] == [False, False, None]
-    assert [m.get("loss") for m in tc_s1] == [False, False, None]
-    assert any(
-        "[image omitted]" in m["content"] for m in s1["messages"] if m["role"] == "user"
-    )
-
-
-def test_sft_export_masks_retry_and_empty_think_and_blocks_special_tokens(
-    tmp_path: Path,
-) -> None:
-    traj = {
-        "schema_version": 3,
-        "episode_key": "ep_retry",
-        "query_id": "q1",
-        "environment": "libero",
-        "model": {"name": "deepseek-v4.1-flash"},
-        "outcome": {
-            "success": False,
-            "turns": 4,
-            "termination_reason": "response_truncated",
-        },
-        "tools": SAMPLE_TOOLS,
-        "images": {},
-        "compaction_events": [],
-        "chains": [
-            {
-                "chain_id": 0,
-                "prefix_wire_count": 2,
-                "messages": [
-                    {"role": "system", "content": "sys"},
-                    {"role": "user", "content": "open"},
-                    # Turn 0: invalid parallel tool call -> Validation feedback (must be masked!)
-                    {
-                        "role": "assistant",
-                        "content": None,
-                        "reasoning_content": "bad parallel",
-                        "tool_calls": [
-                            {
-                                "id": "call_00_a",
-                                "type": "function",
-                                "function": {
-                                    "name": "segment",
-                                    "arguments": '{"prompt":"a"}',
-                                },
-                            },
-                            {
-                                "id": "call_00_b",
-                                "type": "function",
-                                "function": {
-                                    "name": "segment",
-                                    "arguments": '{"prompt":"b"}',
-                                },
-                            },
-                        ],
-                    },
-                    {
-                        "role": "user",
-                        "content": "Validation feedback:\nUse one tool call per response.\n\nFix the errors and try again.",
-                    },
-                    # Turn 1: empty thinking -> must be masked!
-                    {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [
-                            {
-                                "id": "call_00_c",
-                                "type": "function",
-                                "function": {
-                                    "name": "segment",
-                                    "arguments": '{"prompt":"a"}',
-                                },
-                            }
-                        ],
-                    },
-                    {"role": "tool", "tool_call_id": "call_00_c", "content": '["ok"]'},
-                    # Turn 2: valid recovery turn -> supervised!
-                    {
-                        "role": "assistant",
-                        "content": "Done.",
-                        "reasoning_content": "Valid thought",
-                    },
-                    # Turn 3: truncated final turn -> dropped by drop_truncated_final_turn!
-                    {
-                        "role": "assistant",
-                        "content": None,
-                        "reasoning_content": "Infinite loop...",
-                    },
-                ],
-            }
-        ],
-    }
-
-    samples, drops = convert_trajectory_to_samples(
-        traj, traj_dir=tmp_path, include_metadata=True
-    )
-    assert not drops
-    assert len(samples) == 1
-    s = samples[0][0]
-    assts = [m for m in s["messages"] if m["role"] == "assistant"]
-    tcs = [m for m in s["messages"] if m["role"] == "tool_call"]
-    assert len(assts) == 3  # truncated Turn 3 dropped!
-    assert [m.get("loss") for m in assts] == [False, False, None]
-    assert [m.get("loss") for m in tcs] == [False, False, False]
-
-    # Contamination guard rejects stray </think> or <image> in assistant content
-    bad_traj = json.loads(json.dumps(traj))
-    bad_traj["chains"][0]["messages"][6]["content"] = "Done.\n</think>\n"
-    bad_samples, bad_drops = convert_trajectory_to_samples(bad_traj, traj_dir=tmp_path)
-    assert not bad_samples
-    assert any("content_special_token_contamination:</think>" in k for k in bad_drops)
+    full = conv.full_wire_messages()
+    active = conv.wire_messages()
+    assert chains[0]["messages"] == full[:8]
+    assert chains[1]["messages"] == active
+    assert full[2]["reasoning_content"].startswith("Thought 0")
+    assert not active[2].get("reasoning_content")
+    assert {"type": "text", "text": "[image omitted]"} in active[4]["content"]
+    assert active[5:] == full[5:]
+    assert conv.images() == [img0, img2, img3]
+    assert set(conv.all_images_by_id().values()) == {img0, img1, img2, img3}
 
 
 def test_rollout_helpers_and_server_binary_unpack() -> None:
